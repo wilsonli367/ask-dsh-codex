@@ -1,0 +1,12 @@
+- id: authorization
+  disabled: false
+- id: credentials
+  disabled: false
+- id: deepseek-account
+  disabled: false
+  config:
+    desktopPlatform: !!js "process.platform === 'darwin' || process.platform === 'win32' ? process.platform : null"
+- id: agent-default-model
+  config:
+    provider: !!js "process.env.DSH_PROVIDER || 'deepseek-official'"
+    model: !!js "process.env.DSH_MODEL || 'deepseek-flash'"

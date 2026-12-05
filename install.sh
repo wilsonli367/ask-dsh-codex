@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+GEMINI_DIR="${GEMINI_DIR:-$HOME/.gemini}"
+PLUGINS_DIR="$GEMINI_DIR/config/plugins"
+SKILLS_DIR="$GEMINI_DIR/config/skills"
+BIN_DIR="$GEMINI_DIR/antigravity/bin"
+
+WITH_RULES=0
+if [ "${1:-}" = "--with-rules" ]; then
+  WITH_RULES=1
+fi
+
+mkdir -p "$PLUGINS_DIR" "$SKILLS_DIR" "$BIN_DIR"
+
+rm -rf "$PLUGINS_DIR/ask-dsh" "$PLUGINS_DIR/ask-codex"
+cp -R "$ROOT/plugins/ask-dsh" "$PLUGINS_DIR/ask-dsh"
+cp -R "$ROOT/plugins/ask-codex" "$PLUGINS_DIR/ask-codex"
+
+rm -rf "$SKILLS_DIR/gpt-prompt-architect"
+cp -R "$ROOT/skills/gpt-prompt-architect" "$SKILLS_DIR/gpt-prompt-architect"
+
+chmod +x \
+  "$PLUGINS_DIR/ask-dsh/skills/ask-dsh/scripts/ask-dsh" \
+  "$PLUGINS_DIR/ask-dsh/dist/mcp-server.mjs" \
+  "$PLUGINS_DIR/ask-codex/skills/ask-codex/scripts/ask-codex" \
+  "$PLUGINS_DIR/ask-codex/dist/mcp-server.mjs"
+
+ln -sf "$PLUGINS_DIR/ask-dsh/skills/ask-dsh/scripts/ask-dsh" "$BIN_DIR/ask-dsh"
+ln -sf "$PLUGINS_DIR/ask-codex/skills/ask-codex/scripts/ask-codex" "$BIN_DIR/ask-codex"
+
+if [ "$WITH_RULES" -eq 1 ]; then
+  if [ -f "$GEMINI_DIR/GEMINI.md" ]; then
+    cp "$GEMINI_DIR/GEMINI.md" "$GEMINI_DIR/GEMINI.md.bak.$(date +%Y%m%d-%H%M%S)"
+  fi
+  cp "$ROOT/templates/GEMINI.md" "$GEMINI_DIR/GEMINI.md"
+  echo "已安装全局规则模板到: $GEMINI_DIR/GEMINI.md"
+elif [ ! -f "$GEMINI_DIR/GEMINI.md" ]; then
+  cp "$ROOT/templates/GEMINI.md" "$GEMINI_DIR/GEMINI.md"
+  echo "已初始化全局规则模板到: $GEMINI_DIR/GEMINI.md"
+else
+  echo "保留现有 $GEMINI_DIR/GEMINI.md（如需覆盖为本仓库模板，可运行 ./install.sh --with-rules）"
+fi
+
+echo "安装完成："
+echo "  - 插件: $PLUGINS_DIR/ask-dsh , $PLUGINS_DIR/ask-codex"
+echo "  - 技能: $SKILLS_DIR/gpt-prompt-architect"
+echo "  - 命令: $BIN_DIR/ask-dsh , $BIN_DIR/ask-codex"
+echo
+echo "下一步请在终端分别自检（确保已登录对应桌面版或配置 API Key）："
+echo "  ask-dsh --check"
+echo "  ask-codex --check"

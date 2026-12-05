@@ -1,0 +1,11 @@
+{
+  "name": "ask-codex",
+  "displayName": "Ask Codex",
+  "description": "将编码、续聊、终审和联网调研任务通过 Codex CLI 派发给 GPT (默认编码 GPT-6.2 Sol / 终审 GPT-6.2 Astra，不含出图)。",
+  "version": "1.0.0",
+  "suggestedPrompts": [
+    "用 ask-codex --check 检查本机 Codex CLI 和 GPT 连通性",
+    "用 ask-codex 派 GPT-6.2 Sol 在当前目录完成指定开发任务",
+    "用 ask-codex --review 让 GPT-6.2 Astra 终审当前 git 仓库改动"
+  ]
+}

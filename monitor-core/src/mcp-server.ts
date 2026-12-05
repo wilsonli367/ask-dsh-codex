@@ -1,0 +1,220 @@
+import {
+  registerAppResource,
+  registerAppTool,
+  RESOURCE_MIME_TYPE,
+} from '@modelcontextprotocol/ext-apps/server';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { readFileSync, realpathSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import { fitPayloadUnderLimit } from './payload-limit.js';
+import {
+  abortRun,
+  defaultBaseDir,
+  getRunDetail,
+  listRuns,
+} from './runs-store.js';
+import type { MonitorTarget } from './types.js';
+
+export interface TargetConfig {
+  target: MonitorTarget;
+  title: string;
+  serverName: string;
+  resourceUri: string;
+  openToolName: string;
+  listToolName: string;
+  detailToolName: string;
+  abortToolName: string;
+}
+
+export function getTargetConfig(target: MonitorTarget): TargetConfig {
+  if (target === 'dsh') {
+    return {
+      target: 'dsh',
+      title: 'DSH 监控',
+      serverName: 'ask-dsh-monitor',
+      resourceUri: 'ui://ask-dsh/monitor.html',
+      openToolName: 'open_dsh_monitor',
+      listToolName: 'dsh_list_runs',
+      detailToolName: 'dsh_get_run_detail',
+      abortToolName: 'dsh_abort_run',
+    };
+  }
+  return {
+    target: 'codex',
+    title: 'Codex 监控',
+    serverName: 'ask-codex-monitor',
+    resourceUri: 'ui://ask-codex/monitor.html',
+    openToolName: 'open_codex_monitor',
+    listToolName: 'codex_list_runs',
+    detailToolName: 'codex_get_run_detail',
+    abortToolName: 'codex_abort_run',
+  };
+}
+
+export function createMonitorServer(
+  target: MonitorTarget,
+  loadHtml: () => string,
+  baseDir = defaultBaseDir(target),
+): McpServer {
+  const cfg = getTargetConfig(target);
+  const server = new McpServer({
+    name: cfg.serverName,
+    version: '1.0.0',
+  });
+
+  registerAppResource(
+    server,
+    cfg.title,
+    cfg.resourceUri,
+    {
+      description: `${cfg.title} 实时进度与改动看板`,
+      mimeType: RESOURCE_MIME_TYPE,
+      _meta: { ui: { prefersBorder: false } },
+    },
+    async () => ({
+      contents: [
+        {
+          uri: cfg.resourceUri,
+          mimeType: RESOURCE_MIME_TYPE,
+          text: loadHtml(),
+          _meta: { ui: { prefersBorder: false } },
+        },
+      ],
+    }),
+  );
+
+  registerAppTool(
+    server,
+    cfg.openToolName,
+    {
+      title: cfg.title,
+      description: `在右侧栏或全屏页面打开 ${cfg.title} 实时进度看板（仅当用户明确要求打开看板时调用）。`,
+      inputSchema: {
+        runId: z.string().optional().describe('可选，指定要展示的任务 runId；留空默认展示最新任务'),
+      },
+      _meta: {
+        ui: {
+          resourceUri: cfg.resourceUri,
+        },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: cfg.title },
+            { type: 'global', title: cfg.title },
+          ],
+        },
+      },
+    },
+    async (args) => {
+      const runs = listRuns(target, baseDir, 20);
+      const chosenId = args?.runId || runs[0]?.runId;
+      const detail = chosenId ? await getRunDetail(target, chosenId, baseDir) : null;
+      const summaryLine = detail
+        ? `当前${cfg.title}任务 ${detail.summary.runId}：${detail.summary.status}（${detail.summary.model}）`
+        : `${cfg.title}已就绪，当前暂无任务记录。`;
+      return {
+        content: [{ type: 'text', text: summaryLine }],
+        structuredContent: fitPayloadUnderLimit({
+          target,
+          runs,
+          detail,
+        }),
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    cfg.listToolName,
+    {
+      title: `${cfg.title}列表`,
+      description: '读取本地任务列表（仅界面轮询用）',
+      inputSchema: {
+        limit: z.number().int().min(1).max(50).optional(),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      const runs = listRuns(target, baseDir, args?.limit ?? 25);
+      return {
+        content: [{ type: 'text', text: `runs: ${runs.length}` }],
+        structuredContent: fitPayloadUnderLimit({ target, runs }),
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    cfg.detailToolName,
+    {
+      title: `${cfg.title}详情`,
+      description: '读取单个任务的实时时间线、改动对比和额度统计（仅界面轮询用）',
+      inputSchema: {
+        runId: z.string().optional(),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      const runs = listRuns(target, baseDir, 25);
+      const detail = await getRunDetail(target, args?.runId, baseDir);
+      return {
+        content: [{ type: 'text', text: detail ? detail.summary.status : 'empty' }],
+        structuredContent: fitPayloadUnderLimit({ target, runs, detail }),
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    cfg.abortToolName,
+    {
+      title: `中止 ${cfg.title}任务`,
+      description: '向正在运行的任务发送中止信号（仅界面按钮调用）',
+      inputSchema: {
+        runId: z.string(),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      const res = await abortRun(target, args.runId, baseDir);
+      return {
+        isError: !res.ok,
+        content: [{ type: 'text', text: res.message }],
+        structuredContent: res,
+      };
+    },
+  );
+
+  return server;
+}
+
+function parseCliTarget(argv: string[]): MonitorTarget {
+  const idx = argv.indexOf('--target');
+  const val = idx !== -1 ? argv[idx + 1] : process.env.ASK_MONITOR_TARGET;
+  if (val === 'dsh' || val === 'codex') return val;
+  throw new Error('Missing or invalid --target (expected "dsh" or "codex")');
+}
+
+const isMain = Boolean(
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)),
+);
+if (isMain) {
+  const target = parseCliTarget(process.argv.slice(2));
+  const here = dirname(fileURLToPath(import.meta.url));
+  const loadHtml = () => {
+    const htmlPath = process.env.ASK_MONITOR_HTML || join(here, 'monitor.html');
+    return readFileSync(htmlPath, 'utf8');
+  };
+  const server = createMonitorServer(target, loadHtml);
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}

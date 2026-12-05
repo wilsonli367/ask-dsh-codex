@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>__MONITOR_TITLE__</title>
+  <style>
+    :root {
+      --bg-1: var(--color-background-primary, #0f1117);
+      --bg-2: var(--color-background-secondary, #171a23);
+      --bg-3: var(--color-background-tertiary, #1f2430);
+      --txt-1: var(--color-text-primary, #e6e9ef);
+      --txt-2: var(--color-text-secondary, #9aa4b2);
+      --txt-3: var(--color-text-tertiary, #6d7787);
+      --bdr-1: var(--color-border-primary, #2b3140);
+      --bdr-2: var(--color-border-secondary, #232836);
+      --ok: var(--color-text-success, #3fb950);
+      --ok-bg: var(--color-background-success, rgba(63, 185, 80, 0.14));
+      --warn: var(--color-text-warning, #d29922);
+      --warn-bg: var(--color-background-warning, rgba(210, 153, 34, 0.14));
+      --err: var(--color-text-danger, #f85149);
+      --err-bg: var(--color-background-danger, rgba(248, 81, 73, 0.14));
+      --info: var(--color-text-info, #58a6ff);
+      --info-bg: var(--color-background-info, rgba(88, 166, 255, 0.14));
+      --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-1);
+      color: var(--txt-1);
+      font-family: var(--font);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .shell {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    .topbar {
+      padding: 10px 12px;
+      background: var(--bg-2);
+      border-bottom: 1px solid var(--bdr-1);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      font-weight: 600;
+      font-size: 13px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--info-bg);
+      color: var(--info);
+      letter-spacing: 0.2px;
+    }
+
+    .run-select {
+      flex: 1;
+      min-width: 150px;
+      background: var(--bg-3);
+      color: var(--txt-1);
+      border: 1px solid var(--bdr-1);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      font-family: var(--font);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .badge.running { background: var(--info-bg); color: var(--info); }
+    .badge.completed { background: var(--ok-bg); color: var(--ok); }
+    .badge.failed { background: var(--err-bg); color: var(--err); }
+    .badge.aborted { background: var(--warn-bg); color: var(--warn); }
+
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .running .dot { animation: pulse 1.2s infinite ease-in-out; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.8); }
+    }
+
+    .meta-line {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--txt-2);
+    }
+    .mono { font-family: var(--mono); }
+    .truncate {
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 6px;
+      padding: 8px 12px;
+      background: var(--bg-1);
+      border-bottom: 1px solid var(--bdr-2);
+    }
+    .stat {
+      background: var(--bg-2);
+      border: 1px solid var(--bdr-2);
+      border-radius: 6px;
+      padding: 5px 7px;
+      min-width: 0;
+    }
+    .stat-k { font-size: 10px; color: var(--txt-3); }
+    .stat-v { font-size: 12px; font-weight: 600; font-family: var(--mono); margin-top: 1px; }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 12px;
+      background: var(--bg-2);
+      border-bottom: 1px solid var(--bdr-1);
+      flex-wrap: wrap;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+    }
+    .tab-btn {
+      background: transparent;
+      color: var(--txt-2);
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--bg-3);
+      color: var(--txt-1);
+      border-color: var(--bdr-1);
+      font-weight: 600;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn {
+      background: var(--bg-3);
+      color: var(--txt-1);
+      border: 1px solid var(--bdr-1);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .btn:hover:not(:disabled) { filter: brightness(1.1); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn.danger { background: var(--err-bg); color: var(--err); border-color: var(--err); }
+    .btn.primary { background: var(--info-bg); color: var(--info); border-color: var(--info); }
+
+    .followup-bar {
+      display: none;
+      gap: 6px;
+      padding: 8px 12px;
+      background: var(--bg-2);
+      border-bottom: 1px solid var(--bdr-1);
+    }
+    .followup-bar.open { display: flex; }
+    .followup-input {
+      flex: 1;
+      background: var(--bg-1);
+      color: var(--txt-1);
+      border: 1px solid var(--bdr-1);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 12px;
+      font-family: var(--font);
+    }
+
+    .body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 12px 18px;
+      display: block;
+    }
+
+    .section-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 2px 0 6px;
+      font-size: 11px;
+      color: var(--txt-2);
+    }
+
+    .card {
+      flex-shrink: 0;
+      margin-bottom: 6px;
+      background: var(--bg-2);
+      border: 1px solid var(--bdr-2);
+      border-radius: 7px;
+      overflow: hidden;
+    }
+    .card-hd {
+      padding: 5px 9px;
+      min-height: 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 12px;
+    }
+    .card-hd:hover { background: var(--bg-3); }
+    .card-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      font-weight: 500;
+    }
+    .kind-tag {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-3);
+      color: var(--txt-2);
+      flex-shrink: 0;
+    }
+    .card-bd {
+      border-top: 1px solid var(--bdr-2);
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--txt-2);
+      max-height: 280px;
+      overflow-y: auto;
+    }
+    .card-bd.hidden { display: none; }
+
+    .diff-line { display: block; padding: 0 4px; }
+    .diff-add { background: var(--ok-bg); color: var(--ok); }
+    .diff-del { background: var(--err-bg); color: var(--err); }
+    .diff-hunk { color: var(--info); }
+
+    .final-box {
+      flex-shrink: 0;
+      margin-bottom: 10px;
+      background: var(--bg-2);
+      border: 1px solid var(--bdr-1);
+      border-radius: 8px;
+      padding: 10px 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 12px;
+    }
+    .final-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--info);
+      margin-bottom: 6px;
+    }
+
+    .running-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 12px;
+      background: var(--info-bg);
+      color: var(--info);
+      font-size: 11px;
+      border-bottom: 1px solid var(--bdr-1);
+    }
+    .running-banner.show { display: flex; }
+
+    .empty {
+      margin: 40px auto;
+      text-align: center;
+      color: var(--txt-2);
+      max-width: 300px;
+    }
+    .notice {
+      font-size: 11px;
+      color: var(--warn);
+      padding: 4px 12px;
+      background: var(--warn-bg);
+      display: none;
+    }
+    .notice.show { display: block; }
+
+    @media (max-width: 460px) {
+      .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="topbar">
+      <div class="row">
+        <span class="brand" id="brandBadge">__MONITOR_TITLE__</span>
+        <select class="run-select" id="runSelect" aria-label="选择任务"></select>
+        <span class="badge" id="statusBadge"><span class="dot"></span><span id="statusText">加载中</span></span>
+      </div>
+      <div class="meta-line">
+        <span id="metaModel">-</span>
+        <span id="metaMode">-</span>
+        <span class="mono" id="metaElapsed">0s</span>
+        <span class="mono truncate" id="metaWorkdir" title="">-</span>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="stat-k">输入</div><div class="stat-v" id="stInput">-</div></div>
+      <div class="stat"><div class="stat-k">输出</div><div class="stat-v" id="stOutput">-</div></div>
+      <div class="stat"><div class="stat-k">缓存命中</div><div class="stat-v" id="stCacheRead">-</div></div>
+      <div class="stat"><div class="stat-k">命中率</div><div class="stat-v" id="stCacheRate">-</div></div>
+      <div class="stat"><div class="stat-k">总消耗</div><div class="stat-v" id="stTotal">-</div></div>
+    </div>
+
+    <div class="controls">
+      <div class="tabs">
+        <button class="tab-btn active" id="tabStream" type="button">实时流</button>
+        <button class="tab-btn" id="tabDiff" type="button">改动对比</button>
+      </div>
+      <div class="actions">
+        <button class="btn" id="btnRefresh" type="button">刷新</button>
+        <button class="btn danger" id="btnAbort" type="button" disabled>中止任务</button>
+        <button class="btn primary" id="btnFollowup" type="button" style="display:none">发回对话续改</button>
+      </div>
+    </div>
+
+    <div class="followup-bar" id="followupBar">
+      <input class="followup-input" id="followupInput" type="text" placeholder="输入追加指令，发送回当前对话继续执行..." />
+      <button class="btn primary" id="btnSendFollowup" type="button">发送</button>
+      <button class="btn" id="btnCancelFollowup" type="button">取消</button>
+    </div>
+
+    <div class="running-banner" id="runningBanner">
+      <span id="runningBannerText">后台有任务运行中</span>
+      <button class="btn primary" id="btnJumpRunning" type="button">跳转查看</button>
+    </div>
+
+    <div class="notice" id="noticeBar"></div>
+
+    <div class="body" id="contentBody">
+      <div class="empty">正在连接监控服务...</div>
+    </div>
+  </div>
+  <script>/*__APP_JS__*/</script>
+</body>
+</html>
