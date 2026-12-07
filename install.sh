@@ -14,9 +14,10 @@ fi
 
 mkdir -p "$PLUGINS_DIR" "$SKILLS_DIR" "$BIN_DIR"
 
-rm -rf "$PLUGINS_DIR/ask-dsh" "$PLUGINS_DIR/ask-codex"
+rm -rf "$PLUGINS_DIR/ask-dsh" "$PLUGINS_DIR/ask-codex" "$PLUGINS_DIR/agy-context-monitor"
 cp -R "$ROOT/plugins/ask-dsh" "$PLUGINS_DIR/ask-dsh"
 cp -R "$ROOT/plugins/ask-codex" "$PLUGINS_DIR/ask-codex"
+cp -R "$ROOT/plugins/agy-context-monitor" "$PLUGINS_DIR/agy-context-monitor"
 
 rm -rf "$SKILLS_DIR/gpt-prompt-architect"
 cp -R "$ROOT/skills/gpt-prompt-architect" "$SKILLS_DIR/gpt-prompt-architect"
@@ -25,7 +26,8 @@ chmod +x \
   "$PLUGINS_DIR/ask-dsh/skills/ask-dsh/scripts/ask-dsh" \
   "$PLUGINS_DIR/ask-dsh/dist/mcp-server.mjs" \
   "$PLUGINS_DIR/ask-codex/skills/ask-codex/scripts/ask-codex" \
-  "$PLUGINS_DIR/ask-codex/dist/mcp-server.mjs"
+  "$PLUGINS_DIR/ask-codex/dist/mcp-server.mjs" \
+  "$PLUGINS_DIR/agy-context-monitor/dist/mcp-server.mjs"
 
 ln -sf "$PLUGINS_DIR/ask-dsh/skills/ask-dsh/scripts/ask-dsh" "$BIN_DIR/ask-dsh"
 ln -sf "$PLUGINS_DIR/ask-codex/skills/ask-codex/scripts/ask-codex" "$BIN_DIR/ask-codex"
@@ -44,7 +46,7 @@ else
 fi
 
 echo "安装完成："
-echo "  - 插件: $PLUGINS_DIR/ask-dsh , $PLUGINS_DIR/ask-codex"
+echo "  - 插件: $PLUGINS_DIR/ask-dsh , $PLUGINS_DIR/ask-codex , $PLUGINS_DIR/agy-context-monitor"
 echo "  - 技能: $SKILLS_DIR/gpt-prompt-architect"
 echo "  - 命令: $BIN_DIR/ask-dsh , $BIN_DIR/ask-codex"
 echo

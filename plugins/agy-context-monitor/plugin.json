@@ -1,0 +1,9 @@
+{
+  "name": "agy-context-monitor",
+  "displayName": "Context Monitor",
+  "description": "本机反重力上下文窗口、缓存命中率、子代理消耗与排障诊断只读监控面板（单对话与全局总览一键切换）。",
+  "version": "1.0.0",
+  "suggestedPrompts": [
+    "打开 Context Monitor 查看当前对话上下文窗口和缓存命中率"
+  ]
+}
