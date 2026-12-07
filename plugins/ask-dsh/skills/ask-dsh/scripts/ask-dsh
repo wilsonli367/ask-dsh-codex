@@ -171,13 +171,35 @@ write_run_meta() {
   local log_path="${13}"
   local out_path="${14}"
   local events_path="${15}"
+  local prompt="${16:-}"
 
   "$NODE_BIN" -e '
     const fs = require("fs");
     const [
       metaPath, runId, pidStr, mode, workdir, provider, model,
-      status, startedStr, endedStr, exitStr, sessionId, logPath, outPath, eventsPath
+      status, startedStr, endedStr, exitStr, sessionId, logPath, outPath, eventsPath, prompt
     ] = process.argv.slice(1);
+    let agyConversationId = (process.env.ANTIGRAVITY_CONVERSATION_ID || "").trim() || undefined;
+    let agyRootConversationId;
+    let agyStepIndex;
+    const rawSourceMeta = process.env.ANTIGRAVITY_SOURCE_METADATA || "";
+    if (rawSourceMeta.trim()) {
+      try {
+        const sm = JSON.parse(rawSourceMeta);
+        if (!agyConversationId && typeof sm.conversationId === "string" && sm.conversationId.trim()) {
+          agyConversationId = sm.conversationId.trim();
+        }
+        if (typeof sm.rootConversationId === "string" && sm.rootConversationId.trim()) {
+          agyRootConversationId = sm.rootConversationId.trim();
+        }
+        if (typeof sm.stepIndex === "number" && Number.isFinite(sm.stepIndex) && sm.stepIndex >= 0) {
+          agyStepIndex = Math.floor(sm.stepIndex);
+        }
+      } catch {}
+    }
+    if (!agyRootConversationId && agyConversationId) {
+      agyRootConversationId = agyConversationId;
+    }
     const data = {
       runId,
       target: "dsh",
@@ -194,18 +216,23 @@ write_run_meta() {
       logPath,
       outPath,
       eventsPath,
+      prompt: prompt || undefined,
+      agyConversationId,
+      agyRootConversationId,
+      agyStepIndex,
     };
     fs.writeFileSync(metaPath, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
     fs.chmodSync(metaPath, 0o600);
   ' "$meta_path" "$run_id" "$pid" "$mode" "$workdir" "$provider" "$model" \
     "$status" "$started_at" "$ended_at" "$exit_code" "$session_id" \
-    "$log_path" "$out_path" "$events_path"
+    "$log_path" "$out_path" "$events_path" "$prompt"
 }
 
-run() {  # run <名字> <记录权限模式|空> <工作目录> <dsh 参数...>
+run() {  # run <名字> <记录权限模式|空> <工作目录> <展示提示词> <dsh 参数...>
   local name="$1"; shift
   local record_mode="$1"; shift
   local workdir="$1"; shift
+  local prompt="$1"; shift
   local run_id="$TS_PREFIX-$name"
   local out="$LOG-$name.md"
   local err="$LOG-$name.err.log"
@@ -237,7 +264,7 @@ run() {  # run <名字> <记录权限模式|空> <工作目录> <dsh 参数...>
   local started_at
   started_at="$("$NODE_BIN" -e 'process.stdout.write(String(Date.now()))')"
   write_run_meta "$meta" "$run_id" "0" "$name" "$workdir" "$runtime_provider" "$runtime_model" \
-    "running" "$started_at" "" "" "" "$log" "$out" "$events"
+    "running" "$started_at" "" "" "" "$log" "$out" "$events" "$prompt"
 
   local child_pid=""
   (
@@ -247,7 +274,7 @@ run() {  # run <名字> <记录权限模式|空> <工作目录> <dsh 参数...>
   child_pid=$!
 
   write_run_meta "$meta" "$run_id" "$child_pid" "$name" "$workdir" "$runtime_provider" "$runtime_model" \
-    "running" "$started_at" "" "" "" "$log" "$out" "$events"
+    "running" "$started_at" "" "" "" "$log" "$out" "$events" "$prompt"
 
   trap '
     if [ -n "${child_pid:-}" ]; then
@@ -256,7 +283,7 @@ run() {  # run <名字> <记录权限模式|空> <工作目录> <dsh 参数...>
     fi
     ended_at="$("$NODE_BIN" -e "process.stdout.write(String(Date.now()))")"
     write_run_meta "$meta" "$run_id" "${child_pid:-0}" "$name" "$workdir" "$runtime_provider" "$runtime_model" \
-      "aborted" "$started_at" "$ended_at" "130" "" "$log" "$out" "$events" || true
+      "aborted" "$started_at" "$ended_at" "130" "" "$log" "$out" "$events" "$prompt" || true
     rm -f "$patch_tmp" "$err"
     exit 130
   ' INT TERM
@@ -322,7 +349,7 @@ run() {  # run <名字> <记录权限模式|空> <工作目录> <dsh 参数...>
     local fail_status="failed"
     [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ] && fail_status="aborted"
     write_run_meta "$meta" "$run_id" "$child_pid" "$name" "$workdir" "$runtime_provider" "$runtime_model" \
-      "$fail_status" "$started_at" "$ended_at" "$rc" "$sid" "$log" "$out" "$events"
+      "$fail_status" "$started_at" "$ended_at" "$rc" "$sid" "$log" "$out" "$events" "$prompt"
     echo "DeepSeek 运行失败, 日志: $log" >&2
     [ -n "$parse_err" ] && echo "$parse_err" >&2
     if grep -q "MISSING_CREDENTIAL" "$log"; then
@@ -333,7 +360,7 @@ run() {  # run <名字> <记录权限模式|空> <工作目录> <dsh 参数...>
   fi
 
   write_run_meta "$meta" "$run_id" "$child_pid" "$name" "$workdir" "$runtime_provider" "$runtime_model" \
-    "completed" "$started_at" "$ended_at" "$rc" "$sid" "$log" "$out" "$events"
+    "completed" "$started_at" "$ended_at" "$rc" "$sid" "$log" "$out" "$events" "$prompt"
 
   [ -n "$record_mode" ] && save_session_mode "$sid" "$record_mode"
 
@@ -348,7 +375,7 @@ case "${1:-}" in
     require_runtime
     tmp_dir="$(mktemp -d)"
     rc=0
-    run check read-only "$tmp_dir" --permission-mode read-only --approval-policy never \
+    run check read-only "$tmp_dir" "只回复这一句: DeepSeek 已接通" --permission-mode read-only --approval-policy never \
       "只回复这一句: DeepSeek 已接通" || rc=$?
     rm -rf "$tmp_dir"
     exit "$rc"
@@ -359,15 +386,15 @@ case "${1:-}" in
     saved_mode="$(load_session_mode "$2")"
     case "$saved_mode" in
       read-only)
-        run resume "" "$workdir" --session-id "$2" --approval-policy never \
+        run resume "" "$workdir" "$4" --session-id "$2" --approval-policy never \
           "$4 $READONLY_FOLLOWUP"
         ;;
       workspace-write)
-        run resume "" "$workdir" --session-id "$2" --approval-policy never \
+        run resume "" "$workdir" "$4" --session-id "$2" --approval-policy never \
           "$4 $RULES"
         ;;
       *)
-        run resume "" "$workdir" --session-id "$2" --approval-policy never \
+        run resume "" "$workdir" "$4" --session-id "$2" --approval-policy never \
           "$4"
         ;;
     esac
@@ -380,13 +407,15 @@ case "${1:-}" in
       echo "不是有效 git 仓库或尚未提交, 先 git init 并提交一次" >&2
       exit 1
     fi
-    run review read-only "$workdir" --permission-mode read-only --approval-policy never \
+    review_prompt="$REVIEW_ASK"
+    [ -n "${3:-}" ] && review_prompt="${3}"$'\n\n'"$REVIEW_ASK"
+    run review read-only "$workdir" "$review_prompt" --permission-mode read-only --approval-policy never \
       "$REVIEW_ASK ${3:-}"
     ;;
   --research)
     need $# 3
     workdir="$(resolve_dir "$2")"
-    run research read-only "$workdir" --permission-mode read-only --approval-policy never \
+    run research read-only "$workdir" "$3" --permission-mode read-only --approval-policy never \
       "上网查资料回答问题: 多个来源互相核对, 结论附网址, 查不到就直说。
 中文交回, 先写结论。问题: $3"
     ;;
@@ -396,7 +425,7 @@ case "${1:-}" in
   *)
     need $# 2
     workdir="$(resolve_dir "$1")"
-    run work workspace-write "$workdir" --permission-mode workspace-write --approval-policy never \
+    run work workspace-write "$workdir" "$2" --permission-mode workspace-write --approval-policy never \
       "$2 $RULES"
     ;;
 esac

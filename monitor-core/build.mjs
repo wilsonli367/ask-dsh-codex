@@ -34,6 +34,7 @@ async function buildTarget({ target, title, outDir }) {
     platform: 'node',
     format: 'esm',
     target: 'node20',
+    external: ['node:sqlite'],
     minify: false,
     banner: { js: SERVER_BANNER },
   });
@@ -47,6 +48,7 @@ async function buildTarget({ target, title, outDir }) {
     format: 'iife',
     target: 'es2022',
     minify: true,
+    charset: 'utf8',
     define: {
       __MONITOR_TARGET__: JSON.stringify(target),
       __MONITOR_TITLE__: JSON.stringify(title),

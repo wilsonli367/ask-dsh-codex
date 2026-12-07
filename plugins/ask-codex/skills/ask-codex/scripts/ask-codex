@@ -58,13 +58,35 @@ write_run_meta() {
   local log_path="${12}"
   local out_path="${13}"
   local events_path="${14}"
+  local prompt="${15:-}"
 
   "$NODE_BIN" -e '
     const fs = require("fs");
     const [
       metaPath, runId, pidStr, mode, workdir, model,
-      status, startedStr, endedStr, exitStr, sessionId, logPath, outPath, eventsPath
+      status, startedStr, endedStr, exitStr, sessionId, logPath, outPath, eventsPath, prompt
     ] = process.argv.slice(1);
+    let agyConversationId = (process.env.ANTIGRAVITY_CONVERSATION_ID || "").trim() || undefined;
+    let agyRootConversationId;
+    let agyStepIndex;
+    const rawSourceMeta = process.env.ANTIGRAVITY_SOURCE_METADATA || "";
+    if (rawSourceMeta.trim()) {
+      try {
+        const sm = JSON.parse(rawSourceMeta);
+        if (!agyConversationId && typeof sm.conversationId === "string" && sm.conversationId.trim()) {
+          agyConversationId = sm.conversationId.trim();
+        }
+        if (typeof sm.rootConversationId === "string" && sm.rootConversationId.trim()) {
+          agyRootConversationId = sm.rootConversationId.trim();
+        }
+        if (typeof sm.stepIndex === "number" && Number.isFinite(sm.stepIndex) && sm.stepIndex >= 0) {
+          agyStepIndex = Math.floor(sm.stepIndex);
+        }
+      } catch {}
+    }
+    if (!agyRootConversationId && agyConversationId) {
+      agyRootConversationId = agyConversationId;
+    }
     const data = {
       runId,
       target: "codex",
@@ -81,18 +103,23 @@ write_run_meta() {
       logPath,
       outPath,
       eventsPath,
+      prompt: prompt || undefined,
+      agyConversationId,
+      agyRootConversationId,
+      agyStepIndex,
     };
     fs.writeFileSync(metaPath, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
     fs.chmodSync(metaPath, 0o600);
   ' "$meta_path" "$run_id" "$pid" "$mode" "$workdir" "$model" \
     "$status" "$started_at" "$ended_at" "$exit_code" "$session_id" \
-    "$log_path" "$out_path" "$events_path"
+    "$log_path" "$out_path" "$events_path" "$prompt"
 }
 
-run() {  # run <名字> <工作目录> <模型> <codex 参数...>
+run() {  # run <名字> <工作目录> <模型> <展示提示词> <codex 参数...>
   local name="$1"; shift
   local workdir="$1"; shift
   local model="$1"; shift
+  local prompt="$1"; shift
   local run_id="$TS_PREFIX-$$-$name"
   local out="$LOG-$name.md"
   local err="$LOG-$name.log"
@@ -112,7 +139,7 @@ run() {  # run <名字> <工作目录> <模型> <codex 参数...>
   local started_at
   started_at="$("$NODE_BIN" -e 'process.stdout.write(String(Date.now()))')"
   write_run_meta "$meta" "$run_id" "0" "$name" "$workdir" "$model" \
-    "running" "$started_at" "" "" "" "$err" "$out" "$events"
+    "running" "$started_at" "" "" "" "$err" "$out" "$events" "$prompt"
 
   local child_pid=""
   (
@@ -122,7 +149,7 @@ run() {  # run <名字> <工作目录> <模型> <codex 参数...>
   child_pid=$!
 
   write_run_meta "$meta" "$run_id" "$child_pid" "$name" "$workdir" "$model" \
-    "running" "$started_at" "" "" "" "$err" "$out" "$events"
+    "running" "$started_at" "" "" "" "$err" "$out" "$events" "$prompt"
 
   trap '
     if [ -n "${child_pid:-}" ]; then
@@ -131,7 +158,7 @@ run() {  # run <名字> <工作目录> <模型> <codex 参数...>
     fi
     ended_at="$("$NODE_BIN" -e "process.stdout.write(String(Date.now()))")"
     write_run_meta "$meta" "$run_id" "${child_pid:-0}" "$name" "$workdir" "$model" \
-      "aborted" "$started_at" "$ended_at" "130" "" "$err" "$out" "$events" || true
+      "aborted" "$started_at" "$ended_at" "130" "" "$err" "$out" "$events" "$prompt" || true
     exit 130
   ' INT TERM
 
@@ -175,12 +202,12 @@ run() {  # run <名字> <工作目录> <模型> <codex 参数...>
     local fail_status="failed"
     [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ] && fail_status="aborted"
     write_run_meta "$meta" "$run_id" "$child_pid" "$name" "$workdir" "$model" \
-      "$fail_status" "$started_at" "$ended_at" "$rc" "$sid" "$err" "$out" "$events"
+      "$fail_status" "$started_at" "$ended_at" "$rc" "$sid" "$err" "$out" "$events" "$prompt"
     echo "Codex 运行失败, 日志: $err"; tail -n 20 "$err"; exit 1
   fi
 
   write_run_meta "$meta" "$run_id" "$child_pid" "$name" "$workdir" "$model" \
-    "completed" "$started_at" "$ended_at" "$rc" "$sid" "$err" "$out" "$events"
+    "completed" "$started_at" "$ended_at" "$rc" "$sid" "$err" "$out" "$events" "$prompt"
 
   echo "会话ID: $sid"
   echo "过程日志: $err"
@@ -195,14 +222,14 @@ case "${1:-}" in
       { echo "Codex 未登录: 打开 ChatGPT 桌面版登录"; exit 1; }
     tmp_dir="$(mktemp -d)"
     rc=0
-    run check "$tmp_dir" "$WORK" exec --json -m $WORK -c 'model_reasoning_effort="low"' -s read-only \
+    run check "$tmp_dir" "$WORK" "只回复这一句: GPT 已接通" exec --json -m $WORK -c 'model_reasoning_effort="low"' -s read-only \
       --skip-git-repo-check -C "$tmp_dir" "只回复这一句: GPT 已接通" || rc=$?
     rm -rf "$tmp_dir"
     exit "$rc" ;;
   --resume)
     need $# 4
     workdir="$(resolve_dir "$3")"
-    run resume "$workdir" "$WORK" exec resume --json "$2" -m $WORK -c "$EFFORT" \
+    run resume "$workdir" "$WORK" "$4" exec resume --json "$2" -m $WORK -c "$EFFORT" \
       -c 'sandbox_mode="workspace-write"' "$4 $RULES" ;;
   --review)
     need $# 2
@@ -211,7 +238,9 @@ case "${1:-}" in
        ! (cd "$workdir" && env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE git rev-parse --verify HEAD >/dev/null 2>&1); then
       echo "不是 git 仓库, 先 git init 并提交一次"; exit 1
     fi
-    run review "$workdir" "$REVIEW" exec --json -m $REVIEW -c "$EFFORT" -s read-only -C . \
+    review_prompt="$REVIEW_ASK"
+    [ -n "${3:-}" ] && review_prompt="${3}"$'\n\n'"$REVIEW_ASK"
+    run review "$workdir" "$REVIEW" "$review_prompt" exec --json -m $REVIEW -c "$EFFORT" -s read-only -C . \
       "$REVIEW_ASK ${3:-}" ;;
   --image)
     echo "ask-codex 已停用出图，生图请仅使用反重力自带生图能力" >&2
@@ -219,13 +248,13 @@ case "${1:-}" in
   --research)
     need $# 3
     workdir="$(resolve_dir "$2")"
-    run research "$workdir" "$REVIEW" exec --json -m $REVIEW -s workspace-write --skip-git-repo-check -C "$workdir" \
+    run research "$workdir" "$REVIEW" "$3" exec --json -m $REVIEW -s workspace-write --skip-git-repo-check -C "$workdir" \
       "上网查资料回答问题: 多个来源互相核对, 结论附网址, 查不到就直说。
 中文交回, 先写结论。问题: $3" ;;
   -*|"") echo "参数不对, 用法见脚本开头" >&2; exit 2 ;;
   *)
     need $# 2
     workdir="$(resolve_dir "$1")"
-    run work "$workdir" "$WORK" exec --json -m $WORK -c "$EFFORT" -s workspace-write \
+    run work "$workdir" "$WORK" "$2" exec --json -m $WORK -c "$EFFORT" -s workspace-write \
       --skip-git-repo-check -C "$workdir" "$2 $RULES" ;;
 esac

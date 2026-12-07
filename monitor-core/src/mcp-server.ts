@@ -9,12 +9,12 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { defaultAntigravityDir } from './agy-windows.js';
 import { fitPayloadUnderLimit } from './payload-limit.js';
 import {
   abortRun,
   defaultBaseDir,
-  getRunDetail,
-  listRuns,
+  getMonitorSnapshot,
 } from './runs-store.js';
 import type { MonitorTarget } from './types.js';
 
@@ -58,8 +58,10 @@ export function createMonitorServer(
   target: MonitorTarget,
   loadHtml: () => string,
   baseDir = defaultBaseDir(target),
+  antigravityDir = defaultAntigravityDir(),
 ): McpServer {
   const cfg = getTargetConfig(target);
+  const directories = { baseDir, antigravityDir };
   const server = new McpServer({
     name: cfg.serverName,
     version: '1.0.0',
@@ -94,6 +96,7 @@ export function createMonitorServer(
       description: `在右侧栏或全屏页面打开 ${cfg.title} 实时进度看板（仅当用户明确要求打开看板时调用）。`,
       inputSchema: {
         runId: z.string().optional().describe('可选，指定要展示的任务 runId；留空默认展示最新任务'),
+        conversationId: z.string().optional().describe('可选，指定要绑定的反重力主窗口对话 ID；留空时自动识别当前活跃主窗口'),
       },
       _meta: {
         ui: {
@@ -108,19 +111,20 @@ export function createMonitorServer(
       },
     },
     async (args) => {
-      const runs = listRuns(target, baseDir, 20);
-      const chosenId = args?.runId || runs[0]?.runId;
-      const detail = chosenId ? await getRunDetail(target, chosenId, baseDir) : null;
-      const summaryLine = detail
-        ? `当前${cfg.title}任务 ${detail.summary.runId}：${detail.summary.status}（${detail.summary.model}）`
+      const payload = fitPayloadUnderLimit(await getMonitorSnapshot(target, {
+        ...directories,
+        windowId: args?.conversationId,
+        runId: args?.runId,
+        limit: 20,
+        preferRunWindow: true,
+      }));
+      const summary = payload.detail?.summary;
+      const summaryLine = summary
+        ? `当前${cfg.title}任务 ${summary.runId}：${summary.status}（${summary.model}）`
         : `${cfg.title}已就绪，当前暂无任务记录。`;
       return {
         content: [{ type: 'text', text: summaryLine }],
-        structuredContent: fitPayloadUnderLimit({
-          target,
-          runs,
-          detail,
-        }),
+        structuredContent: payload,
       };
     },
   );
@@ -133,16 +137,22 @@ export function createMonitorServer(
       description: '读取本地任务列表（仅界面轮询用）',
       inputSchema: {
         limit: z.number().int().min(1).max(50).optional(),
+        windowId: z.string().optional(),
       },
       _meta: {
         ui: { visibility: ['app'] },
       },
     },
     async (args) => {
-      const runs = listRuns(target, baseDir, args?.limit ?? 25);
+      const payload = fitPayloadUnderLimit(await getMonitorSnapshot(target, {
+        ...directories,
+        windowId: args?.windowId,
+        limit: args?.limit ?? 25,
+        includeDetail: false,
+      }));
       return {
-        content: [{ type: 'text', text: `runs: ${runs.length}` }],
-        structuredContent: fitPayloadUnderLimit({ target, runs }),
+        content: [{ type: 'text', text: `runs: ${payload.runs.length}` }],
+        structuredContent: payload,
       };
     },
   );
@@ -155,17 +165,22 @@ export function createMonitorServer(
       description: '读取单个任务的实时时间线、改动对比和额度统计（仅界面轮询用）',
       inputSchema: {
         runId: z.string().optional(),
+        windowId: z.string().optional(),
       },
       _meta: {
         ui: { visibility: ['app'] },
       },
     },
     async (args) => {
-      const runs = listRuns(target, baseDir, 25);
-      const detail = await getRunDetail(target, args?.runId, baseDir);
+      const payload = fitPayloadUnderLimit(await getMonitorSnapshot(target, {
+        ...directories,
+        runId: args?.runId,
+        windowId: args?.windowId,
+        limit: 25,
+      }));
       return {
-        content: [{ type: 'text', text: detail ? detail.summary.status : 'empty' }],
-        structuredContent: fitPayloadUnderLimit({ target, runs, detail }),
+        content: [{ type: 'text', text: payload.detail?.summary.status ?? 'empty' }],
+        structuredContent: payload,
       };
     },
   );

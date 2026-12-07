@@ -11,17 +11,25 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
+import {
+  defaultAntigravityDir,
+  readAntigravityWindows,
+  recoverPromptFromTranscript,
+  type RunAttribution,
+} from './agy-windows.js';
 import { collectWorkdirDiff } from './git-diff.js';
 import {
   isPidAlive,
   parseEventsByTarget,
   reconcileMetaStatus,
 } from './parsers.js';
-import type {
-  MonitorTarget,
-  RunDetail,
-  RunMeta,
-  RunSummary,
+import {
+  ALL_WINDOWS_ID,
+  type MonitorPayload,
+  type MonitorTarget,
+  type RunDetail,
+  type RunMeta,
+  type RunSummary,
 } from './types.js';
 
 const SAFE_ID = /^[A-Za-z0-9._-]+$/;
@@ -69,8 +77,12 @@ function readJsonWithinDir<T>(rootDir: string, filePath: string): T | null {
   }
 }
 
-function buildSummary(target: MonitorTarget, meta: RunMeta, eventsText: string): RunSummary {
-  const parsed = parseEventsByTarget(target, eventsText, meta);
+function buildSummary(
+  target: MonitorTarget,
+  meta: RunMeta,
+  parsed: ReturnType<typeof parseEventsByTarget>,
+  attribution?: RunAttribution,
+): RunSummary {
   let status = reconcileMetaStatus(meta);
   if (status === 'running' && parsed.derivedStatus && !isPidAlive(meta.pid)) {
     status = parsed.derivedStatus;
@@ -102,37 +114,117 @@ function buildSummary(target: MonitorTarget, meta: RunMeta, eventsText: string):
             ? '已中止'
             : '执行失败',
     usage: parsed.usage,
+    ...attribution,
   };
 }
 
-/** List recent runs strictly scoped to the given target's baseDir. */
-export function listRuns(target: MonitorTarget, baseDir = defaultBaseDir(target), limit = 30): RunSummary[] {
-  const runsDir = runsDirOf(baseDir);
+interface WindowQuery {
+  antigravityDir?: string;
+  windowId?: string;
+}
+
+interface MonitorQuery extends WindowQuery {
+  baseDir?: string;
+  runId?: string;
+  limit?: number;
+  explicitWindow?: boolean;
+  preferRunWindow?: boolean;
+  includeDetail?: boolean;
+}
+
+interface IndexedRun {
+  meta: RunMeta;
+  attribution?: RunAttribution;
+}
+
+function readRunMetas(target: MonitorTarget, baseDir: string, runsDir: string): RunMeta[] {
   if (!isRealDir(baseDir) || !isRealDir(runsDir)) return [];
 
   let files: string[];
   try {
-    files = readdirSync(runsDir).filter((f) => f.endsWith('.meta.json'));
+    files = readdirSync(runsDir).filter((file) => file.endsWith('.meta.json'));
   } catch {
     return [];
   }
 
-  const summaries: RunSummary[] = [];
+  const metas: RunMeta[] = [];
   for (const file of files) {
     const meta = readJsonWithinDir<RunMeta>(runsDir, join(runsDir, file));
-    if (!meta || !meta.runId || !SAFE_ID.test(meta.runId) || meta.target !== target) continue;
-    const eventsPath = join(runsDir, `${meta.runId}.events.jsonl`);
-    const eventsText = readTextWithinDir(runsDir, eventsPath);
-    summaries.push(buildSummary(target, meta, eventsText));
+    if (!meta || !meta.runId || !SAFE_ID.test(meta.runId) || meta.target !== target
+      || file !== meta.runId + '.meta.json') continue;
+    metas.push(meta);
   }
+  return metas;
+}
 
-  summaries.sort((a, b) => {
-    if (a.status === 'running' && b.status !== 'running') return -1;
-    if (a.status !== 'running' && b.status === 'running') return 1;
+function createRunView(target: MonitorTarget, {
+  baseDir = defaultBaseDir(target),
+  antigravityDir = defaultAntigravityDir(),
+  windowId,
+  runId,
+  preferRunWindow,
+}: MonitorQuery) {
+  const runsDir = runsDirOf(baseDir);
+  const index = readAntigravityWindows(antigravityDir);
+  const indexedRuns = readRunMetas(target, baseDir, runsDir).map((meta) => ({
+    meta,
+    attribution: index.resolveAttribution(meta),
+  }));
+  const matchedRun = preferRunWindow && runId
+    ? indexedRuns.find(({ meta }) => meta.runId === runId)
+    : undefined;
+  const runWindow = matchedRun
+    ? (matchedRun.attribution?.rootConversationId ?? ALL_WINDOWS_ID)
+    : undefined;
+  const requested = windowId?.trim() || runWindow;
+  const resolveRequestedRoot = (id: string): string => {
+    const fromDb = index.resolveRoot(id);
+    if (fromDb !== id) return fromDb;
+    const fromMeta = indexedRuns.find(({ meta }) => (
+      typeof meta.agyConversationId === 'string' && meta.agyConversationId.trim() === id
+      && typeof meta.agyRootConversationId === 'string' && meta.agyRootConversationId.trim()
+    ))?.attribution?.rootConversationId;
+    return fromMeta || fromDb;
+  };
+  const { windows, activeWindowId } = index.windowOptions(
+    indexedRuns,
+    requested && requested !== ALL_WINDOWS_ID ? resolveRequestedRoot(requested) : requested,
+  );
+  const scoped = indexedRuns.filter(({ attribution }) => (
+    activeWindowId === ALL_WINDOWS_ID || attribution?.rootConversationId === activeWindowId
+  ));
+  return { baseDir, antigravityDir, runsDir, scoped, windows, activeWindowId, windowRequested: Boolean(requested) };
+}
+
+type RunView = ReturnType<typeof createRunView>;
+
+function parseRun(target: MonitorTarget, { meta }: IndexedRun, runsDir: string) {
+  const eventsText = readTextWithinDir(runsDir, join(runsDir, meta.runId + '.events.jsonl'));
+  return parseEventsByTarget(target, eventsText, meta);
+}
+
+function listSummaries(target: MonitorTarget, view: RunView): RunSummary[] {
+  const summaries = view.scoped.map((entry) => (
+    buildSummary(target, entry.meta, parseRun(target, entry, view.runsDir), entry.attribution)
+  ));
+  return summaries.sort((a, b) => {
+    if (view.activeWindowId === ALL_WINDOWS_ID) {
+      const runningFirst = Number(b.status === 'running') - Number(a.status === 'running');
+      if (runningFirst) return runningFirst;
+    }
     return b.startedAt - a.startedAt;
   });
+}
 
-  return summaries.slice(0, limit);
+/** List recent runs scoped to the target and, when supplied, a specific window. */
+export function listRuns(
+  target: MonitorTarget,
+  baseDir = defaultBaseDir(target),
+  limit = 30,
+  options: WindowQuery = {},
+): RunSummary[] {
+  const view = createRunView(target, { ...options, baseDir, windowId: options.windowId?.trim() || ALL_WINDOWS_ID });
+  return listSummaries(target, view).slice(0, limit);
 }
 
 /** Load full detail (timeline, final output, usage, git diff) for a runId or latest run. */
@@ -140,29 +232,42 @@ export async function getRunDetail(
   target: MonitorTarget,
   runId?: string,
   baseDir = defaultBaseDir(target),
+  options: WindowQuery = {},
 ): Promise<RunDetail | null> {
-  const runsDir = runsDirOf(baseDir);
-  if (!isRealDir(baseDir) || !isRealDir(runsDir)) return null;
+  const view = createRunView(target, { ...options, baseDir, windowId: options.windowId?.trim() || ALL_WINDOWS_ID });
+  return readDetail(target, view, view.activeWindowId === ALL_WINDOWS_ID && runId && !SAFE_ID.test(runId) ? undefined : runId);
+}
 
-  let chosenId = runId && SAFE_ID.test(runId) ? runId : '';
-  if (!chosenId) {
-    const all = listRuns(target, baseDir, 1);
-    if (all.length === 0) return null;
-    chosenId = all[0].runId;
+async function readDetail(
+  target: MonitorTarget,
+  view: RunView,
+  runId?: string,
+  orderedRuns?: RunSummary[],
+): Promise<RunDetail | null> {
+  let chosen: IndexedRun | undefined;
+  if (runId || orderedRuns || view.activeWindowId === ALL_WINDOWS_ID) {
+    const chosenId = runId || (orderedRuns ?? listSummaries(target, view))[0]?.runId;
+    chosen = view.scoped.find(({ meta }) => meta.runId === chosenId);
+  } else {
+    chosen = view.scoped.reduce<IndexedRun | undefined>((latest, entry) => (
+      !latest || entry.meta.startedAt > latest.meta.startedAt ? entry : latest
+    ), undefined);
   }
+  if (!chosen) return null;
 
-  const meta = readJsonWithinDir<RunMeta>(runsDir, join(runsDir, `${chosenId}.meta.json`));
-  if (!meta || meta.runId !== chosenId || meta.target !== target) return null;
-
-  const eventsPath = join(runsDir, `${chosenId}.events.jsonl`);
-  const eventsText = readTextWithinDir(runsDir, eventsPath);
-  const parsed = parseEventsByTarget(target, eventsText, meta);
-  const summary = buildSummary(target, meta, eventsText);
+  const { meta, attribution } = chosen;
+  const parsed = parseRun(target, chosen, view.runsDir);
+  const summary = buildSummary(target, meta, parsed, attribution);
 
   let finalText = parsed.finalText;
   if (!finalText && meta.outPath) {
-    finalText = readTextWithinDir(resolve(baseDir), meta.outPath).trim();
+    finalText = readTextWithinDir(resolve(view.baseDir), meta.outPath).trim();
   }
+  const metaPrompt = typeof meta.prompt === 'string' ? meta.prompt.trim() : '';
+  const conversationId = attribution?.conversationId || attribution?.rootConversationId;
+  const prompt = metaPrompt || (conversationId
+    ? recoverPromptFromTranscript(conversationId, target, summary.mode, meta.startedAt, view.antigravityDir, summary.workdir)
+    : undefined);
 
   const diff = summary.workdir
     ? await collectWorkdirDiff(summary.workdir)
@@ -171,8 +276,32 @@ export async function getRunDetail(
   return {
     summary,
     timeline: parsed.timeline,
+    ...(prompt ? { prompt, promptSource: metaPrompt ? 'meta' : 'transcript' } : {}),
     finalText,
     diff,
+  };
+}
+
+export async function getMonitorSnapshot(
+  target: MonitorTarget,
+  options: MonitorQuery = {},
+): Promise<MonitorPayload> {
+  const view = createRunView(target, options);
+  const runs = listSummaries(target, view);
+  const limit = options.limit ?? 30;
+  const detail = options.includeDetail === false ? undefined : await readDetail(target, view, options.runId, runs);
+  const pagedRuns = runs.slice(0, limit);
+  if (detail && !pagedRuns.some((r) => r.runId === detail.summary.runId)) {
+    if (pagedRuns.length >= limit && pagedRuns.length > 0) pagedRuns[pagedRuns.length - 1] = detail.summary;
+    else pagedRuns.push(detail.summary);
+  }
+  return {
+    target,
+    runs: pagedRuns,
+    ...(options.includeDetail === false ? {} : { detail }),
+    windows: view.windows,
+    activeWindowId: view.activeWindowId,
+    explicitWindow: options.explicitWindow ?? view.windowRequested,
   };
 }
 

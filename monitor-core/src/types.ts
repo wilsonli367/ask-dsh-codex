@@ -2,6 +2,16 @@ export type MonitorTarget = 'dsh' | 'codex';
 
 export type RunStatus = 'running' | 'completed' | 'failed' | 'aborted';
 
+export const ALL_WINDOWS_ID = '__all__';
+
+export interface WindowOption {
+  conversationId: string;
+  title: string;
+  isActive: boolean;
+  lastModifiedMs: number;
+  runCount: number;
+}
+
 export interface RunMeta {
   runId: string;
   target: MonitorTarget;
@@ -18,6 +28,10 @@ export interface RunMeta {
   logPath?: string;
   outPath?: string;
   eventsPath?: string;
+  prompt?: string;
+  agyConversationId?: string;
+  agyRootConversationId?: string;
+  agyStepIndex?: number;
 }
 
 export type TimelineKind =
@@ -65,6 +79,9 @@ export interface RunSummary {
   stepCount: number;
   currentStepLabel: string;
   usage: UsageSummary;
+  rootConversationId?: string;
+  conversationId?: string;
+  fromSubagent?: boolean;
 }
 
 export interface DiffFile {
@@ -85,6 +102,17 @@ export interface WorkdirDiff {
 export interface RunDetail {
   summary: RunSummary;
   timeline: TimelineItem[];
+  prompt?: string;
+  promptSource?: 'meta' | 'transcript';
   finalText: string;
   diff: WorkdirDiff;
+}
+
+export interface MonitorPayload {
+  target: MonitorTarget;
+  runs: RunSummary[];
+  detail?: RunDetail | null;
+  windows: WindowOption[];
+  activeWindowId: string;
+  explicitWindow?: boolean;
 }

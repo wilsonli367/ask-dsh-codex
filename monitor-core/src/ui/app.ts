@@ -4,12 +4,15 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import { z } from 'zod';
-import type {
-  MonitorTarget,
-  RunDetail,
-  RunStatus,
-  RunSummary,
-  TimelineItem,
+import {
+  ALL_WINDOWS_ID,
+  type MonitorPayload,
+  type MonitorTarget,
+  type RunDetail,
+  type RunStatus,
+  type RunSummary,
+  type TimelineItem,
+  type WindowOption,
 } from '../types.js';
 
 declare const __MONITOR_TARGET__: MonitorTarget;
@@ -39,12 +42,14 @@ const KIND_LABEL: Record<string, string> = {
   error: '错误',
 };
 
-interface Payload {
-  target?: MonitorTarget;
-  runs?: RunSummary[];
-  detail?: RunDetail | null;
-}
+type Payload = Partial<MonitorPayload>;
 
+let windows: WindowOption[] = [];
+let lockedWindowId = '';
+let windowExplicitlyChosen = false;
+let windowLockedByHost = false;
+let isGlobalSurface = false;
+let initializedSurface = false;
 let runs: RunSummary[] = [];
 let detail: RunDetail | null = null;
 let selectedRunId = '';
@@ -55,15 +60,22 @@ let abortArmed = false;
 let isSwitching = false;
 let selectBusy = false;
 let selectBusyTimer: number | null = null;
+let windowSelectBusy = false;
+let windowSelectBusyTimer: number | null = null;
 let lastOptionsSig = '';
+let lastWindowOptionsSig = '';
 let lastRenderedHtml = '';
 let fetchSeq = 0;
 let pollTimer: number | null = null;
 let tickTimer: number | null = null;
+let copiedResetTimer: number | null = null;
+let copiedRunId = '';
+let followupDraftRunId = '';
 let inFlight = false;
 const expandedIds = new Set<string>();
 
 const el = (id: string) => document.getElementById(id)!;
+const windowSelect = el('windowSelect') as HTMLSelectElement;
 const runSelect = el('runSelect') as HTMLSelectElement;
 const statusBadge = el('statusBadge');
 const statusText = el('statusText');
@@ -155,11 +167,79 @@ function clearSelectBusy(): void {
   }
 }
 
+function armWindowSelectBusy(): void {
+  windowSelectBusy = true;
+  if (windowSelectBusyTimer !== null) window.clearTimeout(windowSelectBusyTimer);
+  windowSelectBusyTimer = window.setTimeout(() => {
+    windowSelectBusy = false;
+    windowSelectBusyTimer = null;
+    renderWindowOptions();
+  }, 4000);
+}
+
+function clearWindowSelectBusy(): void {
+  windowSelectBusy = false;
+  if (windowSelectBusyTimer !== null) {
+    window.clearTimeout(windowSelectBusyTimer);
+    windowSelectBusyTimer = null;
+  }
+}
+
+function currentWindowTitle(): string {
+  if (!lockedWindowId || lockedWindowId === ALL_WINDOWS_ID) return '全部窗口';
+  const found = windows.find((w) => w.conversationId === lockedWindowId);
+  return found ? found.title : lockedWindowId.slice(0, 8);
+}
+
+function renderWindowOptions(): void {
+  if (windowSelectBusy) return;
+  const effectiveWin = lockedWindowId || ALL_WINDOWS_ID;
+  const sig =
+    `${effectiveWin}|` +
+    windows.map((w) => `${w.conversationId}:${w.isActive ? 1 : 0}:${w.runCount}:${w.title}`).join('|');
+  if (sig === lastWindowOptionsSig && windowSelect.options.length > 0) {
+    if (windowSelect.value !== effectiveWin) {
+      windowSelect.value = effectiveWin;
+    }
+    return;
+  }
+  lastWindowOptionsSig = sig;
+  windowSelect.innerHTML = '';
+
+  const hasCurrentInList =
+    effectiveWin === ALL_WINDOWS_ID || windows.some((w) => w.conversationId === effectiveWin);
+  if (!hasCurrentInList && effectiveWin) {
+    const opt = document.createElement('option');
+    opt.value = effectiveWin;
+    opt.textContent = `窗口 ${effectiveWin.slice(0, 8)} (0单)`;
+    opt.selected = true;
+    windowSelect.appendChild(opt);
+  }
+
+  for (const w of windows) {
+    const opt = document.createElement('option');
+    opt.value = w.conversationId;
+    const dot = w.isActive ? '● ' : '';
+    const countTag = w.runCount > 0 ? ` (${w.runCount}单)` : '';
+    opt.textContent = `${dot}${w.title}${countTag}`;
+    if (w.conversationId === effectiveWin) opt.selected = true;
+    windowSelect.appendChild(opt);
+  }
+
+  const allOpt = document.createElement('option');
+  allOpt.value = ALL_WINDOWS_ID;
+  allOpt.textContent = '全部窗口（含外部终端）';
+  if (effectiveWin === ALL_WINDOWS_ID) allOpt.selected = true;
+  windowSelect.appendChild(allOpt);
+}
+
 function renderRunOptions(): void {
   if (selectBusy) {
     return;
   }
-  const sig = runs.map((r) => `${r.runId}:${r.status}:${r.workdir}:${r.mode}:${r.model}`).join('|');
+  const sig =
+    `${lockedWindowId}|` +
+    runs.map((r) => `${r.runId}:${r.status}:${r.workdir}:${r.mode}:${r.model}:${r.fromSubagent ? 1 : 0}`).join('|');
   if (sig === lastOptionsSig && runSelect.options.length > 0) {
     if (selectedRunId && runSelect.value !== selectedRunId) {
       runSelect.value = selectedRunId;
@@ -171,16 +251,22 @@ function renderRunOptions(): void {
   if (runs.length === 0) {
     const opt = document.createElement('option');
     opt.value = '';
-    opt.textContent = '暂无任务记录';
+    opt.textContent =
+      lockedWindowId && lockedWindowId !== ALL_WINDOWS_ID
+        ? '当前主窗口暂无派单记录'
+        : '暂无任务记录';
     runSelect.appendChild(opt);
+    runSelect.disabled = true;
     return;
   }
+  runSelect.disabled = false;
   for (const r of runs) {
     const opt = document.createElement('option');
     opt.value = r.runId;
     const prefix = r.status === 'running' ? '● ' : '';
+    const subTag = r.fromSubagent ? '[子代理] ' : '';
     const t = new Date(r.startedAt).toLocaleTimeString([], { hour12: false });
-    opt.textContent = `${prefix}${t} · ${projName(r.workdir)} · ${r.mode} · ${r.model}`;
+    opt.textContent = `${prefix}${subTag}${t} · ${projName(r.workdir)} · ${r.mode} · ${r.model}`;
     if (r.runId === selectedRunId) opt.selected = true;
     runSelect.appendChild(opt);
   }
@@ -246,6 +332,7 @@ function renderTimelineItem(item: TimelineItem): string {
 }
 
 function render(): void {
+  renderWindowOptions();
   renderRunOptions();
   renderRunningBanner();
   if (isSwitching || !detail || (selectedRunId && detail.summary.runId !== selectedRunId)) {
@@ -262,11 +349,14 @@ function render(): void {
     stTotal.textContent = '-';
     btnAbort.disabled = true;
     btnFollowup.disabled = true;
-    setBodyHtml(
-      isSwitching
-        ? '<div class="empty">正在加载任务详情...</div>'
-        : `<div class="empty">还没有 ${esc(TITLE)} 运行记录。<br/>用 ${esc(CLI_CMD)} 派一次活就会在这里实时出现。</div>`,
-    );
+    tabDiff.textContent = '改动对比';
+    const isScopedWindow = Boolean(lockedWindowId && lockedWindowId !== ALL_WINDOWS_ID);
+    const emptyMsg = isSwitching
+      ? '<div class="empty">正在加载任务详情...</div>'
+      : isScopedWindow
+        ? `<div class="empty">当前主窗口「${esc(currentWindowTitle())}」暂无 ${esc(TITLE)} 派单记录。<br/>在本窗口派一次 ${esc(CLI_CMD)} 会自动实时出现，也可在顶部切到「全部窗口」。</div>`
+        : `<div class="empty">还没有 ${esc(TITLE)} 运行记录。<br/>用 ${esc(CLI_CMD)} 派一次活就会在这里实时出现。</div>`;
+    setBodyHtml(emptyMsg);
     return;
   }
 
@@ -294,12 +384,48 @@ function render(): void {
 
   if (activeTab === 'stream') {
     const blocks: string[] = [];
+    const promptText = detail.prompt?.trim() || '';
+    if (promptText) {
+      const promptToggleId = `prompt:${s.runId}`;
+      const isPromptOpen = expandedIds.has(promptToggleId);
+      const compactPreview = promptText.replace(/\s+/g, ' ').trim();
+      const sourceTag =
+        detail.promptSource === 'transcript'
+          ? `<span class="kind-tag" title="老任务元数据无提示词，已从对应反重力对话记录自动补抓">对话补抓</span>`
+          : '';
+      const isCopied = copiedRunId === s.runId;
+      blocks.push(
+        `<div class="card prompt-card">` +
+        `<div class="card-hd" data-toggle-id="${esc(promptToggleId)}">` +
+        `<div class="card-title">` +
+        `<span class="kind-tag" style="background:var(--info-bg);color:var(--info)">派单提示词</span>` +
+        `${sourceTag}` +
+        `<span class="prompt-meta">${promptText.length} 字</span>` +
+        `</div>` +
+        `<div class="prompt-hd-right">` +
+        `<button class="btn-mini ${isCopied ? 'copied' : ''}" type="button" data-copy-prompt>${isCopied ? '已复制 ✓' : '复制'}</button>` +
+        `<span style="color:var(--txt-3);font-size:11px">${isPromptOpen ? '收起' : '展开'}</span>` +
+        `</div>` +
+        `</div>` +
+        (isPromptOpen
+          ? `<div class="card-bd prompt-body">${esc(promptText)}</div>`
+          : `<div class="prompt-preview" data-toggle-id="${esc(promptToggleId)}">${esc(compactPreview)}</div>`) +
+        `</div>`,
+      );
+    } else {
+      blocks.push(
+        `<div class="card prompt-card-muted">` +
+        `<div class="prompt-empty-row">` +
+        `<span class="kind-tag">派单提示词</span>` +
+        `<span>旧任务未记录提示词</span>` +
+        `</div>` +
+        `</div>`,
+      );
+    }
     if (detail.finalText) {
-      blocks.push(`
-        <div class="final-box">
-          <div class="final-label">最终汇报</div>
-          <div>${esc(detail.finalText)}</div>
-        </div>`);
+      blocks.push(
+        `<div class="final-box"><div class="final-label">最终汇报</div><div class="final-text">${esc(detail.finalText.trim())}</div></div>`,
+      );
     }
 
     const thinkCount = detail.timeline.filter((t) => t.kind === 'thinking').length;
@@ -356,25 +482,107 @@ function render(): void {
 
 const app = new App({ name: TITLE, version: '1.0.0' }, {});
 
-function applyPayload(payload: Payload | undefined): void {
+function clearFollowupDraft(): void {
+  followupDraftRunId = '';
+  followupInput.value = '';
+  followupBar.classList.remove('open');
+}
+
+function applyPayload(payload: Payload | undefined, fromToolResult = false): void {
   if (!payload) return;
+  if (Array.isArray(payload.windows)) {
+    windows = payload.windows;
+  }
+
+  const prevRunId = selectedRunId;
+
+  if (fromToolResult) {
+    if (payload.explicitWindow && payload.activeWindowId) {
+      const changed = lockedWindowId !== payload.activeWindowId;
+      lockedWindowId = payload.activeWindowId;
+      windowExplicitlyChosen = true;
+      windowLockedByHost = true;
+      // Invalidate any in-flight poll started before explicit window binding.
+      fetchSeq++;
+      inFlight = false;
+      isSwitching = false;
+      if (changed) {
+        selectedRunId = '';
+        userLockedRunId = '';
+        detail = null;
+        lastRenderedHtml = '';
+        abortArmed = false;
+        clearFollowupDraft();
+      }
+    } else if (!lockedWindowId || (!windowLockedByHost && !windowExplicitlyChosen)) {
+      if (initializedSurface && isGlobalSurface) {
+        lockedWindowId = ALL_WINDOWS_ID;
+        windowLockedByHost = true;
+        fetchSeq++;
+        inFlight = false;
+        if (payload.activeWindowId && payload.activeWindowId !== ALL_WINDOWS_ID) {
+          render();
+          void fetchDetail(undefined, true);
+          return;
+        }
+      } else if (payload.activeWindowId) {
+        const changed = lockedWindowId !== payload.activeWindowId;
+        lockedWindowId = payload.activeWindowId;
+        windowLockedByHost = true;
+        // Invalidate any earlier unscoped poll so it cannot overwrite the locked window.
+        fetchSeq++;
+        inFlight = false;
+        if (changed) {
+          selectedRunId = '';
+          userLockedRunId = '';
+          detail = null;
+          lastRenderedHtml = '';
+          abortArmed = false;
+          clearFollowupDraft();
+        }
+      }
+    } else if (payload.activeWindowId && payload.activeWindowId !== lockedWindowId) {
+      // Already locked to a specific window; ignore passive push from another window.
+      renderWindowOptions();
+      return;
+    }
+  } else {
+    if (!lockedWindowId && payload.activeWindowId) {
+      lockedWindowId = initializedSurface && isGlobalSurface ? ALL_WINDOWS_ID : payload.activeWindowId;
+    } else if (lockedWindowId && payload.activeWindowId && payload.activeWindowId !== lockedWindowId) {
+      // Discard stale response belonging to a different window than our locked window.
+      renderWindowOptions();
+      return;
+    }
+  }
+
+  const incomingDetailId = payload.detail?.summary.runId || '';
   if (Array.isArray(payload.runs)) {
     runs = payload.runs;
     if (userLockedRunId && !runs.some((r) => r.runId === userLockedRunId)) {
       userLockedRunId = '';
     }
-    if (!selectedRunId && runs.length > 0) {
+    if (runs.length === 0) {
+      selectedRunId = '';
+      detail = null;
+    } else if (fromToolResult && incomingDetailId && runs.some((r) => r.runId === incomingDetailId)) {
+      selectedRunId = incomingDetailId;
+      if (payload.explicitWindow) userLockedRunId = incomingDetailId;
+    } else if (!selectedRunId || !runs.some((r) => r.runId === selectedRunId)) {
       selectedRunId = runs[0].runId;
-    } else if (selectedRunId && !runs.some((r) => r.runId === selectedRunId)) {
-      selectedRunId = runs[0]?.runId || '';
     }
   }
   if (payload.detail !== undefined) {
-    const incomingId = payload.detail?.summary.runId || '';
-    if (!selectedRunId || !incomingId || incomingId === selectedRunId) {
+    if (runs.length === 0) {
+      detail = null;
+    } else if (!selectedRunId || !incomingDetailId || incomingDetailId === selectedRunId) {
       detail = payload.detail;
       if (detail && !selectedRunId) selectedRunId = detail.summary.runId;
     }
+  }
+  if (selectedRunId !== prevRunId) {
+    abortArmed = false;
+    clearFollowupDraft();
   }
   render();
   scheduleNextPoll();
@@ -383,18 +591,25 @@ function applyPayload(payload: Payload | undefined): void {
 async function fetchDetail(explicitRunId?: string, force = false): Promise<void> {
   if (inFlight && !force) return;
   const seq = ++fetchSeq;
+  const requestedWindowId = lockedWindowId;
   inFlight = true;
   try {
     const targetId = explicitRunId ?? selectedRunId;
+    const args: Record<string, string> = {};
+    if (targetId) args.runId = targetId;
+    if (requestedWindowId) args.windowId = requestedWindowId;
     const res = await app.callServerTool({
       name: DETAIL_TOOL,
-      arguments: targetId ? { runId: targetId } : {},
+      arguments: args,
     });
     if (seq !== fetchSeq) return;
+    const incoming = res.structuredContent as Payload | undefined;
+    if (lockedWindowId && incoming?.activeWindowId && incoming.activeWindowId !== lockedWindowId) return;
+    if (requestedWindowId && lockedWindowId && requestedWindowId !== lockedWindowId) return;
     if (explicitRunId && explicitRunId !== selectedRunId) return;
     isSwitching = false;
     showNotice('');
-    applyPayload(res.structuredContent as Payload | undefined);
+    applyPayload(incoming, false);
   } catch (err: unknown) {
     if (seq === fetchSeq) {
       isSwitching = false;
@@ -423,12 +638,44 @@ app.ontoolinput = () => {
   showNotice('');
 };
 app.ontoolresult = (result) => {
-  applyPayload(result.structuredContent as Payload | undefined);
+  applyPayload(result.structuredContent as Payload | undefined, true);
 };
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
+
+windowSelect.addEventListener('mousedown', armWindowSelectBusy);
+windowSelect.addEventListener('blur', () => {
+  clearWindowSelectBusy();
+  renderWindowOptions();
+});
+windowSelect.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    clearWindowSelectBusy();
+    windowSelect.blur();
+  } else if (ev.key === ' ' || ev.key === 'Enter' || ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    armWindowSelectBusy();
+  }
+});
+windowSelect.addEventListener('change', () => {
+  clearWindowSelectBusy();
+  const nextWindowId = windowSelect.value || ALL_WINDOWS_ID;
+  if (nextWindowId === lockedWindowId) return;
+  lockedWindowId = nextWindowId;
+  windowExplicitlyChosen = true;
+  selectedRunId = '';
+  userLockedRunId = '';
+  abortArmed = false;
+  isSwitching = true;
+  detail = null;
+  runs = [];
+  lastRenderedHtml = '';
+  followupInput.value = '';
+  followupBar.classList.remove('open');
+  render();
+  void fetchDetail(undefined, true);
+});
 
 runSelect.addEventListener('mousedown', armSelectBusy);
 runSelect.addEventListener('blur', () => {
@@ -517,12 +764,18 @@ btnAbort.addEventListener('click', async () => {
 });
 
 btnFollowup.addEventListener('click', () => {
-  followupBar.classList.toggle('open');
-  if (followupBar.classList.contains('open')) followupInput.focus();
+  const willOpen = !followupBar.classList.contains('open');
+  followupBar.classList.toggle('open', willOpen);
+  if (willOpen) {
+    followupDraftRunId = detail?.summary.runId || '';
+    followupInput.focus();
+  } else {
+    followupDraftRunId = '';
+  }
 });
 
 btnCancelFollowup.addEventListener('click', () => {
-  followupBar.classList.remove('open');
+  clearFollowupDraft();
 });
 
 btnSendFollowup.addEventListener('click', async () => {
@@ -530,11 +783,15 @@ btnSendFollowup.addEventListener('click', async () => {
     isSwitching ||
     !detail?.summary.sessionId ||
     detail.summary.runId !== selectedRunId ||
+    (followupDraftRunId && detail.summary.runId !== followupDraftRunId) ||
     (runSelect.value && detail.summary.runId !== runSelect.value)
   ) {
+    clearFollowupDraft();
     return;
   }
-  const note = followupInput.value.trim() || '请按当前进度继续排查或完善改动';
+  const sentRunId = detail.summary.runId;
+  const sentRawInput = followupInput.value;
+  const note = sentRawInput.trim() || '请按当前进度继续排查或完善改动';
   const prompt = `请继续用 ${CLI_CMD} --resume ${detail.summary.sessionId} ${detail.summary.workdir} 执行：${note}`;
   btnSendFollowup.disabled = true;
   try {
@@ -542,8 +799,9 @@ btnSendFollowup.addEventListener('click', async () => {
       role: 'user',
       content: [{ type: 'text', text: prompt }],
     });
-    followupInput.value = '';
-    followupBar.classList.remove('open');
+    if (selectedRunId === sentRunId && followupInput.value === sentRawInput) {
+      clearFollowupDraft();
+    }
   } catch (err: unknown) {
     showNotice(`发送失败: ${(err as Error)?.message || '当前视图不支持发回对话'}`);
   } finally {
@@ -551,8 +809,53 @@ btnSendFollowup.addEventListener('click', async () => {
   }
 });
 
+async function copyText(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 contentBody.addEventListener('click', async (ev) => {
   const target = ev.target as HTMLElement;
+  if (target.closest('[data-copy-prompt]')) {
+    ev.stopPropagation();
+    const text = detail?.prompt?.trim() || '';
+    const runId = detail?.summary.runId || '';
+    if (!text || !runId) return;
+    const ok = await copyText(text);
+    if (ok) {
+      copiedRunId = runId;
+      if (copiedResetTimer !== null) window.clearTimeout(copiedResetTimer);
+      copiedResetTimer = window.setTimeout(() => {
+        copiedRunId = '';
+        copiedResetTimer = null;
+        render();
+      }, 1800);
+      render();
+    } else {
+      showNotice('复制失败：当前环境限制访问剪贴板，可展开后手动选中复制');
+    }
+    return;
+  }
   if (target.closest('#btnToggleThinking')) {
     showThinking = !showThinking;
     render();
@@ -595,8 +898,12 @@ async function init(): Promise<void> {
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     const caps = app.getHostCapabilities();
+    isGlobalSurface = !caps?.message;
+    initializedSurface = true;
     if (caps?.message) {
       btnFollowup.style.display = 'inline-block';
+    } else if (!windowExplicitlyChosen) {
+      lockedWindowId = ALL_WINDOWS_ID;
     }
 
     if (tickTimer === null) {

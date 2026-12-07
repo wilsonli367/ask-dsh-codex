@@ -46,41 +46,60 @@
     }
 
     .topbar {
-      padding: 10px 12px;
+      padding: 6px 10px;
       background: var(--bg-2);
       border-bottom: 1px solid var(--bdr-1);
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 5px;
     }
 
     .row {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       flex-wrap: wrap;
     }
 
     .brand {
       font-weight: 600;
-      font-size: 13px;
-      padding: 2px 8px;
+      font-size: 12px;
+      padding: 1px 7px;
       border-radius: 6px;
       background: var(--info-bg);
       color: var(--info);
       letter-spacing: 0.2px;
     }
 
-    .run-select {
+    .run-select,
+    .win-select {
       flex: 1;
-      min-width: 150px;
+      min-width: 120px;
       background: var(--bg-3);
       color: var(--txt-1);
       border: 1px solid var(--bdr-1);
       border-radius: 6px;
-      padding: 4px 8px;
+      padding: 3px 7px;
       font-size: 12px;
       font-family: var(--font);
+    }
+    .win-select {
+      border-color: var(--bdr-1);
+      font-weight: 500;
+    }
+    .run-select:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+    .row-sub {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .sub-label {
+      font-size: 11px;
+      color: var(--txt-3);
+      flex-shrink: 0;
     }
 
     .badge {
@@ -113,9 +132,10 @@
     .meta-line {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       flex-wrap: wrap;
       font-size: 11px;
+      line-height: 1.3;
       color: var(--txt-2);
     }
     .mono { font-family: var(--mono); }
@@ -129,27 +149,27 @@
     .stats {
       display: grid;
       grid-template-columns: repeat(5, minmax(0, 1fr));
-      gap: 6px;
-      padding: 8px 12px;
+      gap: 4px;
+      padding: 5px 10px;
       background: var(--bg-1);
       border-bottom: 1px solid var(--bdr-2);
     }
     .stat {
       background: var(--bg-2);
       border: 1px solid var(--bdr-2);
-      border-radius: 6px;
-      padding: 5px 7px;
+      border-radius: 5px;
+      padding: 3px 6px;
       min-width: 0;
     }
-    .stat-k { font-size: 10px; color: var(--txt-3); }
-    .stat-v { font-size: 12px; font-weight: 600; font-family: var(--mono); margin-top: 1px; }
+    .stat-k { font-size: 10px; line-height: 1.2; color: var(--txt-3); }
+    .stat-v { font-size: 11px; line-height: 1.25; font-weight: 600; font-family: var(--mono); margin-top: 1px; }
 
     .controls {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 6px 12px;
+      gap: 6px;
+      padding: 4px 10px;
       background: var(--bg-2);
       border-bottom: 1px solid var(--bdr-1);
       flex-wrap: wrap;
@@ -164,7 +184,7 @@
       color: var(--txt-2);
       border: 1px solid transparent;
       border-radius: 6px;
-      padding: 4px 10px;
+      padding: 3px 8px;
       font-size: 12px;
       cursor: pointer;
     }
@@ -185,7 +205,7 @@
       color: var(--txt-1);
       border: 1px solid var(--bdr-1);
       border-radius: 6px;
-      padding: 4px 9px;
+      padding: 3px 8px;
       font-size: 11px;
       cursor: pointer;
     }
@@ -217,7 +237,7 @@
       flex: 1;
       min-height: 0;
       overflow-y: auto;
-      padding: 10px 12px 18px;
+      padding: 6px 10px 10px;
       display: block;
     }
 
@@ -226,22 +246,22 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      margin: 2px 0 6px;
+      margin: 4px 0;
       font-size: 11px;
       color: var(--txt-2);
     }
 
     .card {
       flex-shrink: 0;
-      margin-bottom: 6px;
+      margin-bottom: 5px;
       background: var(--bg-2);
       border: 1px solid var(--bdr-2);
       border-radius: 7px;
       overflow: hidden;
     }
     .card-hd {
-      padding: 5px 9px;
-      min-height: 28px;
+      padding: 4px 8px;
+      min-height: 24px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -268,7 +288,7 @@
     }
     .card-bd {
       border-top: 1px solid var(--bdr-2);
-      padding: 8px 10px;
+      padding: 6px 8px;
       font-family: var(--mono);
       font-size: 11px;
       white-space: pre-wrap;
@@ -286,20 +306,86 @@
 
     .final-box {
       flex-shrink: 0;
-      margin-bottom: 10px;
+      margin-bottom: 6px;
       background: var(--bg-2);
       border: 1px solid var(--bdr-1);
-      border-radius: 8px;
-      padding: 10px 12px;
-      white-space: pre-wrap;
-      word-break: break-word;
+      border-radius: 7px;
+      padding: 8px 10px;
       font-size: 12px;
+      line-height: 1.45;
     }
     .final-label {
       font-size: 11px;
       font-weight: 600;
       color: var(--info);
-      margin-bottom: 6px;
+      margin-bottom: 4px;
+      line-height: 1.2;
+    }
+    .final-text {
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .prompt-card {
+      border-color: var(--bdr-1);
+    }
+    .prompt-card-muted {
+      border-style: dashed;
+      border-color: var(--bdr-2);
+    }
+    .prompt-hd-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .prompt-meta {
+      font-size: 10px;
+      color: var(--txt-3);
+      white-space: nowrap;
+    }
+    .btn-mini {
+      background: var(--bg-3);
+      color: var(--txt-2);
+      border: 1px solid var(--bdr-1);
+      border-radius: 4px;
+      padding: 1px 6px;
+      font-size: 10.5px;
+      line-height: 1.35;
+      cursor: pointer;
+    }
+    .btn-mini:hover {
+      color: var(--txt-1);
+      border-color: var(--info);
+    }
+    .btn-mini.copied {
+      background: var(--ok-bg);
+      color: var(--ok);
+      border-color: var(--ok);
+    }
+    .prompt-preview {
+      border-top: 1px solid var(--bdr-2);
+      padding: 4px 8px 6px;
+      font-size: 12px;
+      line-height: 1.4;
+      color: var(--txt-2);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      cursor: pointer;
+    }
+    .prompt-body {
+      max-height: 320px;
+      color: var(--txt-1);
+    }
+    .prompt-empty-row {
+      padding: 4px 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--txt-3);
     }
 
     .running-banner {
@@ -316,7 +402,7 @@
     .running-banner.show { display: flex; }
 
     .empty {
-      margin: 40px auto;
+      margin: 18px auto;
       text-align: center;
       color: var(--txt-2);
       max-width: 300px;
@@ -330,7 +416,7 @@
     }
     .notice.show { display: block; }
 
-    @media (max-width: 460px) {
+    @media (max-width: 340px) {
       .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
   </style>
@@ -340,8 +426,12 @@
     <div class="topbar">
       <div class="row">
         <span class="brand" id="brandBadge">__MONITOR_TITLE__</span>
-        <select class="run-select" id="runSelect" aria-label="选择任务"></select>
+        <select class="win-select" id="windowSelect" aria-label="选择主窗口"></select>
         <span class="badge" id="statusBadge"><span class="dot"></span><span id="statusText">加载中</span></span>
+      </div>
+      <div class="row-sub">
+        <span class="sub-label">任务</span>
+        <select class="run-select" id="runSelect" aria-label="选择任务"></select>
       </div>
       <div class="meta-line">
         <span id="metaModel">-</span>
