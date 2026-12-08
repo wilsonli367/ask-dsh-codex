@@ -19,6 +19,12 @@ import {
   DEFAULT_SETTINGS, MAX_SETTINGS_BYTES, isInsideDirectory, loadSettings, matchCodexPricingRule, matchPricingRule,
   normalizeSettings, resetSettings, saveSettings,
 } from "../src/server/settings.ts";
+import {
+  canCrossSession,
+  findRootConversationId,
+  isConversationAllowedInSidePane,
+  resolveEffectiveView,
+} from "../src/ui/surface-lock.ts";
 
 const EPOCH = new Date("2026-01-02T03:04:05.000Z");
 const day = 86_400_000;
@@ -1515,4 +1521,46 @@ test("the stdio entry point uses CLI directories and the HTML environment overri
   assert.deepEqual(reset.structuredContent, { ok: true, settings: DEFAULT_SETTINGS });
   assert.deepEqual(readdirSync(dataDir), ["settings.json"]);
   assert.equal(existsSync(join(dirname(dataDir), "unused-output")), false);
+});
+
+test("side-pane surface lock hides global view and allows only current session tree including its subagents", () => {
+  assert.equal(canCrossSession({ initializedSurface: false, isGlobalSurface: true }), false);
+  assert.equal(canCrossSession({ initializedSurface: true, isGlobalSurface: false }), false);
+  assert.equal(canCrossSession({ initializedSurface: true, isGlobalSurface: true }), true);
+
+  assert.equal(resolveEffectiveView("global", { initializedSurface: false, isGlobalSurface: false }), "session");
+  assert.equal(resolveEffectiveView("global", { initializedSurface: true, isGlobalSurface: false }), "session");
+  assert.equal(resolveEffectiveView("global", { initializedSurface: true, isGlobalSurface: true }), "global");
+
+  const sessions = [
+    { conversationId: "root-a", parentConversationId: null },
+    { conversationId: "child-a1", parentConversationId: "root-a" },
+    { conversationId: "grandchild-a1", parentConversationId: "child-a1" },
+    { conversationId: "root-b", parentConversationId: null },
+    { conversationId: "child-b1", parentConversationId: "root-b" },
+  ];
+
+  assert.equal(findRootConversationId(sessions, "root-a"), "root-a");
+  assert.equal(findRootConversationId(sessions, "child-a1"), "root-a");
+  assert.equal(findRootConversationId(sessions, "grandchild-a1"), "root-a");
+
+  // Locked to root-a: root-a and its descendants are allowed; root-b and its descendants are blocked.
+  assert.equal(isConversationAllowedInSidePane("root-a", "root-a", sessions), true);
+  assert.equal(isConversationAllowedInSidePane("child-a1", "root-a", sessions), true);
+  assert.equal(isConversationAllowedInSidePane("grandchild-a1", "root-a", sessions), true);
+  assert.equal(isConversationAllowedInSidePane("root-b", "root-a", sessions), false);
+  assert.equal(isConversationAllowedInSidePane("child-b1", "root-a", sessions), false);
+  assert.equal(isConversationAllowedInSidePane("", "root-a", sessions), false);
+
+  // Even if a freshly spawned subagent is not yet in sessions list, links on activeSession in locked tree remain allowed.
+  const activeRoot = {
+    summary: { conversationId: "root-a", parentConversationId: null },
+    children: [{ conversationId: "fresh-child-a" }] as SessionDetail["children"],
+    externalCosts: {
+      runs: [{ fromSubagent: true, sourceConversationId: "fresh-sub-run" }],
+    } as SessionDetail["externalCosts"],
+  };
+  assert.equal(isConversationAllowedInSidePane("fresh-child-a", "root-a", sessions, activeRoot), true);
+  assert.equal(isConversationAllowedInSidePane("fresh-sub-run", "root-a", sessions, activeRoot), true);
+  assert.equal(isConversationAllowedInSidePane("root-b", "root-a", sessions, activeRoot), false);
 });

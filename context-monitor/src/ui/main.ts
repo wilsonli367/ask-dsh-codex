@@ -20,6 +20,12 @@ import type {
   ViewMode,
   WarningLevel,
 } from "../shared/types.ts";
+import {
+  canCrossSession as canCrossSessionFor,
+  findRootConversationId,
+  isConversationAllowedInSidePane,
+  resolveEffectiveView,
+} from "./surface-lock.ts";
 
 type TurnFilter = "all" | "drops" | "tools" | "events";
 type RankTab = "peak" | "cache" | "cost";
@@ -44,6 +50,9 @@ interface AppState {
   toast: string | null;
   data: BootstrapPayload | null;
   requestedConversationId: string | null;
+  initializedSurface: boolean;
+  isGlobalSurface: boolean;
+  lockedRootConversationId: string | null;
 }
 
 const state: AppState = {
@@ -66,10 +75,20 @@ const state: AppState = {
   toast: null,
   data: null,
   requestedConversationId: null,
+  initializedSurface: false,
+  isGlobalSurface: false,
+  lockedRootConversationId: null,
 };
 
-let queuedOpenRefresh: { conversationId?: string } | null = null;
+let queuedOpenRefresh: { conversationId?: string; relock?: boolean } | null = null;
 let connected = false;
+let connectPromise: Promise<void> | null = null;
+let pendingInitialView: ViewMode | null = null;
+let refreshSeq = 0;
+
+function canCrossSession(): boolean {
+  return canCrossSessionFor(state);
+}
 
 let toastTimer: number | null = null;
 const rootEl = document.getElementById("app") as HTMLDivElement;
@@ -196,14 +215,31 @@ function extractStructured<T>(res: unknown): T | null {
   return null;
 }
 
-async function callRefresh(conversationId?: string, silentToast = false) {
+function ensureLockedRoot(payload: BootstrapPayload, forceRelock = false) {
+  if (state.isGlobalSurface) return;
+  if (state.lockedRootConversationId && !forceRelock) return;
+  const activeId = payload.activeSession?.summary.conversationId ?? null;
+  if (activeId) {
+    state.lockedRootConversationId = findRootConversationId(
+      payload.sessions,
+      activeId,
+      payload.activeSession
+    );
+  }
+}
+
+async function callRefresh(conversationId?: string, silentToast = false, relock = false) {
   if (conversationId !== undefined) {
     state.requestedConversationId = conversationId;
   }
   if (state.refreshing) {
-    queuedOpenRefresh = { conversationId: conversationId ?? state.requestedConversationId ?? undefined };
+    queuedOpenRefresh = {
+      conversationId: conversationId ?? state.requestedConversationId ?? undefined,
+      relock: relock || Boolean(queuedOpenRefresh?.relock),
+    };
     return;
   }
+  const seq = ++refreshSeq;
   state.refreshing = true;
   state.error = null;
   render();
@@ -211,23 +247,44 @@ async function callRefresh(conversationId?: string, silentToast = false) {
     if (!connected) {
       await connectHost();
     }
+    const allowCross = canCrossSession();
     const targetId =
       conversationId ??
       state.data?.activeSession?.summary.conversationId ??
+      state.lockedRootConversationId ??
       state.requestedConversationId ??
       undefined;
     const res = await app.callServerTool({
       name: "ctx_get_bootstrap",
       arguments: {
         conversationId: targetId,
-        view: state.view,
+        view: allowCross ? state.view : "session",
         range: state.range,
       },
     });
+    if (seq !== refreshSeq) return;
     const payload = extractStructured<BootstrapPayload>(res);
     if (!payload) throw new Error("服务端返回数据格式异常");
+    if (!allowCross) {
+      ensureLockedRoot(payload, relock);
+      if (
+        state.lockedRootConversationId &&
+        payload.activeSession &&
+        !isConversationAllowedInSidePane(
+          payload.activeSession.summary.conversationId,
+          state.lockedRootConversationId,
+          payload.sessions,
+          payload.activeSession
+        )
+      ) {
+        return;
+      }
+    }
     const prevSessionId = state.data?.activeSession?.summary.conversationId ?? null;
     state.data = payload;
+    if (!allowCross) {
+      state.view = "session";
+    }
     state.loading = false;
     state.hoveredTurnIndex = null;
     state.highlightedTurnIndex = null;
@@ -236,22 +293,40 @@ async function callRefresh(conversationId?: string, silentToast = false) {
     }
     if (!silentToast) showToast("已刷新最新日志");
   } catch (err) {
+    if (seq !== refreshSeq) return;
     state.error = err instanceof Error ? err.message : String(err);
     state.loading = false;
     showToast(`刷新失败：${state.error}`);
   } finally {
-    state.refreshing = false;
-    const queued = queuedOpenRefresh;
-    queuedOpenRefresh = null;
-    render();
-    if (queued) {
-      void callRefresh(queued.conversationId, true);
+    if (seq === refreshSeq) {
+      state.refreshing = false;
+      const queued = queuedOpenRefresh;
+      queuedOpenRefresh = null;
+      render();
+      if (queued) {
+        void callRefresh(queued.conversationId, true, Boolean(queued.relock));
+      }
     }
   }
 }
 
 async function selectSession(conversationId: string, switchToSession = true) {
   if (!conversationId) return;
+  const allowCross = canCrossSession();
+  if (!allowCross) {
+    if (
+      !isConversationAllowedInSidePane(
+        conversationId,
+        state.lockedRootConversationId,
+        state.data?.sessions ?? [],
+        state.data?.activeSession ?? null
+      )
+    ) {
+      return;
+    }
+    switchToSession = true;
+  }
+  const seq = ++refreshSeq;
   state.refreshing = true;
   state.error = null;
   if (switchToSession) state.view = "session";
@@ -261,6 +336,7 @@ async function selectSession(conversationId: string, switchToSession = true) {
       name: "ctx_get_session_detail",
       arguments: { conversationId },
     });
+    if (seq !== refreshSeq) return;
     const payload = extractStructured<{
       session: SessionDetail | null;
       quota?: QuotaOverview;
@@ -268,6 +344,19 @@ async function selectSession(conversationId: string, switchToSession = true) {
       generatedAt: string;
     }>(res);
     if (!payload || !state.data) throw new Error("未获取到会话详情");
+    if (
+      !canCrossSession() &&
+      state.lockedRootConversationId &&
+      payload.session &&
+      !isConversationAllowedInSidePane(
+        payload.session.summary.conversationId,
+        state.lockedRootConversationId,
+        state.data.sessions,
+        payload.session
+      )
+    ) {
+      return;
+    }
     state.data = {
       ...state.data,
       activeSession: payload.session,
@@ -280,11 +369,14 @@ async function selectSession(conversationId: string, switchToSession = true) {
     state.turnFilter = "all";
     state.externalRunsExpanded = false;
   } catch (err) {
+    if (seq !== refreshSeq) return;
     state.error = err instanceof Error ? err.message : String(err);
     showToast(`切换失败：${state.error}`);
   } finally {
-    state.refreshing = false;
-    render();
+    if (seq === refreshSeq) {
+      state.refreshing = false;
+      render();
+    }
   }
 }
 
@@ -1002,35 +1094,44 @@ function renderQuotaAndExternalRow(
 
 function renderSessionView(data: BootstrapPayload): string {
   const { sessions, activeSession, settings } = data;
+  const showSessionPicker = canCrossSession();
   const q = state.searchQuery.trim().toLowerCase();
-  const filteredSessions = q
-    ? sessions.filter(
-        (s) =>
-          s.title.toLowerCase().includes(q) ||
-          s.conversationId.toLowerCase().includes(q) ||
-          s.primaryModel.toLowerCase().includes(q) ||
-          s.workspace.toLowerCase().includes(q)
-      )
-    : sessions;
+  const filteredSessions = showSessionPicker
+    ? q
+      ? sessions.filter(
+          (s) =>
+            s.title.toLowerCase().includes(q) ||
+            s.conversationId.toLowerCase().includes(q) ||
+            s.primaryModel.toLowerCase().includes(q) ||
+            s.workspace.toLowerCase().includes(q)
+        )
+      : sessions
+    : [];
 
   const activeId = activeSession?.summary.conversationId ?? "";
-  const optionsHtml = filteredSessions
-    .map((s) => {
-      const prefix = s.parentConversationId ? "↳ [子代理] " : "";
-      const activeDot = s.isActive ? "● " : "";
-      const childTag = s.childCount > 0 ? ` (+${s.childCount}子)` : "";
-      const label = `${activeDot}${prefix}${s.title}${childTag} · 峰值 ${fmtTokens(s.totals.peakContextTokens)} · 命中 ${fmtPct(s.totals.avgCacheHitRate)}`;
-      return `<option value="${escapeHtml(s.conversationId)}" ${s.conversationId === activeId ? "selected" : ""}>${escapeHtml(label)}</option>`;
-    })
-    .join("");
+  const optionsHtml = showSessionPicker
+    ? filteredSessions
+        .map((s) => {
+          const prefix = s.parentConversationId ? "↳ [子代理] " : "";
+          const activeDot = s.isActive ? "● " : "";
+          const childTag = s.childCount > 0 ? ` (+${s.childCount}子)` : "";
+          const label = `${activeDot}${prefix}${s.title}${childTag} · 峰值 ${fmtTokens(s.totals.peakContextTokens)} · 命中 ${fmtPct(s.totals.avgCacheHitRate)}`;
+          return `<option value="${escapeHtml(s.conversationId)}" ${s.conversationId === activeId ? "selected" : ""}>${escapeHtml(label)}</option>`;
+        })
+        .join("")
+    : "";
 
   if (!activeSession) {
     return `
       <div class="card">
-        <div class="selector-row">
-          <input id="sessionSearch" class="search-input" type="search" placeholder="搜标题 / 模型 / ID…" value="${escapeHtml(state.searchQuery)}" />
-          <select id="sessionSelect" class="select-input">${optionsHtml || `<option value="">暂无会话</option>`}</select>
-        </div>
+        ${
+          showSessionPicker
+            ? `<div class="selector-row">
+                <input id="sessionSearch" class="search-input" type="search" placeholder="搜标题 / 模型 / ID…" value="${escapeHtml(state.searchQuery)}" />
+                <select id="sessionSelect" class="select-input">${optionsHtml || `<option value="">暂无会话</option>`}</select>
+              </div>`
+            : ""
+        }
         <div class="empty-state">本机暂未找到可解析的对话日志</div>
       </div>
     `;
@@ -1074,12 +1175,16 @@ function renderSessionView(data: BootstrapPayload): string {
         : "";
 
   return `
-    <div class="card">
-      <div class="selector-row">
-        <input id="sessionSearch" class="search-input" type="search" placeholder="搜标题 / 模型 / ID…" value="${escapeHtml(state.searchQuery)}" />
-        <select id="sessionSelect" class="select-input">${optionsHtml}</select>
-      </div>
-    </div>
+    ${
+      showSessionPicker
+        ? `<div class="card">
+            <div class="selector-row">
+              <input id="sessionSearch" class="search-input" type="search" placeholder="搜标题 / 模型 / ID…" value="${escapeHtml(state.searchQuery)}" />
+              <select id="sessionSelect" class="select-input">${optionsHtml}</select>
+            </div>
+          </div>`
+        : ""
+    }
 
     ${parentBanner}
     ${alertBanner}
@@ -1690,6 +1795,8 @@ function render() {
   }
 
   const data = state.data;
+  const allowCross = canCrossSession();
+  const effectiveView = resolveEffectiveView(state.view, state);
   rootEl.innerHTML = `
     <header class="topbar">
       <div class="topbar-left">
@@ -1697,10 +1804,14 @@ function render() {
           <span class="brand-dot"></span>
           <span>Context Monitor</span>
         </div>
-        <div class="segmented" role="tablist" aria-label="视图切换">
-          <button class="seg-btn ${state.view === "session" ? "active" : ""}" data-view="session">单对话诊断</button>
-          <button class="seg-btn ${state.view === "global" ? "active" : ""}" data-view="global">全局总览</button>
-        </div>
+        ${
+          allowCross
+            ? `<div class="segmented" role="tablist" aria-label="视图切换">
+                <button class="seg-btn ${effectiveView === "session" ? "active" : ""}" data-view="session">单对话诊断</button>
+                <button class="seg-btn ${effectiveView === "global" ? "active" : ""}" data-view="global">全局总览</button>
+              </div>`
+            : ""
+        }
       </div>
       <div class="topbar-right">
         <span class="meta-stamp" title="上次读取时间">更新 ${fmtTimeOnly(data.meta.generatedAt)}</span>
@@ -1709,7 +1820,7 @@ function render() {
       </div>
     </header>
     <main class="main">
-      ${state.view === "session" ? renderSessionView(data) : renderGlobalView(data)}
+      ${effectiveView === "session" ? renderSessionView(data) : renderGlobalView(data)}
     </main>
     ${renderSettingsModal()}
     ${state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : ""}
@@ -1767,6 +1878,7 @@ function bindEvents() {
   // View switch
   rootEl.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (!canCrossSession()) return;
       const next = btn.dataset.view as ViewMode;
       if (next && next !== state.view) {
         state.view = next;
@@ -1806,6 +1918,7 @@ function bindEvents() {
   const selectEl = document.getElementById("sessionSelect") as HTMLSelectElement | null;
   if (selectEl) {
     selectEl.addEventListener("change", () => {
+      if (!canCrossSession()) return;
       if (selectEl.value) void selectSession(selectEl.value, true);
     });
   }
@@ -2050,20 +2163,30 @@ app.ontoolresult = (result) => {
   if (!raw) return;
   if (raw.mode === "open") {
     if (raw.initialView === "session" || raw.initialView === "global") {
-      state.view = raw.initialView;
+      if (state.initializedSurface) {
+        state.view = state.isGlobalSurface ? raw.initialView : "session";
+      } else {
+        pendingInitialView = raw.initialView;
+      }
     }
     if (raw.range === "7d" || raw.range === "30d" || raw.range === "all") {
       state.range = raw.range;
     }
-    const targetId = typeof raw.conversationId === "string" ? raw.conversationId : undefined;
-    void callRefresh(targetId, true);
+    const targetId =
+      typeof raw.conversationId === "string" && raw.conversationId.trim()
+        ? raw.conversationId.trim()
+        : undefined;
+    void callRefresh(targetId, true, Boolean(targetId));
     return;
   }
   const payload = raw as unknown as BootstrapPayload;
   if (payload.meta && payload.globalOverview) {
     const prevSessionId = state.data?.activeSession?.summary.conversationId ?? null;
+    if (!canCrossSession()) {
+      ensureLockedRoot(payload);
+    }
     state.data = payload;
-    state.view = payload.initialView || state.view;
+    state.view = canCrossSession() ? payload.initialView || state.view : "session";
     state.range = payload.range || state.range;
     state.loading = false;
     state.error = null;
@@ -2080,17 +2203,39 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function connectHost() {
-  await app.connect();
-  connected = true;
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (connected) return;
+  if (!connectPromise) {
+    connectPromise = (async () => {
+      await app.connect();
+      connected = true;
+      const caps = app.getHostCapabilities();
+      state.isGlobalSurface = !caps?.message;
+      state.initializedSurface = true;
+      if (!state.isGlobalSurface) {
+        state.view = "session";
+        if (state.data) {
+          ensureLockedRoot(state.data);
+        }
+      } else if (pendingInitialView) {
+        state.view = pendingInitialView;
+      }
+      pendingInitialView = null;
+      const ctx = app.getHostContext();
+      if (ctx?.theme) applyDocumentTheme(ctx.theme);
+      if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    })().catch((err) => {
+      connectPromise = null;
+      throw err;
+    });
+  }
+  await connectPromise;
 }
 
 async function init() {
   render();
   try {
     await connectHost();
+    render();
   } catch (err) {
     state.error = err instanceof Error ? err.message : String(err);
     state.loading = false;
