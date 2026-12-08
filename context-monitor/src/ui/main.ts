@@ -2197,8 +2197,13 @@ app.ontoolresult = (result) => {
   }
 };
 
+function syncTheme(theme: Parameters<typeof applyDocumentTheme>[0]): void {
+  applyDocumentTheme(theme);
+  document.documentElement.style.colorScheme = theme === "light" ? "light" : "dark";
+}
+
 app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.theme) syncTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
@@ -2221,7 +2226,7 @@ async function connectHost() {
       }
       pendingInitialView = null;
       const ctx = app.getHostContext();
-      if (ctx?.theme) applyDocumentTheme(ctx.theme);
+      if (ctx?.theme) syncTheme(ctx.theme);
       if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     })().catch((err) => {
       connectPromise = null;

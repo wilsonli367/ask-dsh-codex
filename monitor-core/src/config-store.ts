@@ -88,7 +88,8 @@ function statIfExists(path: string) {
 function readRegularFile(path: string, maxBytes?: number): string | undefined {
   try {
     if (!lstatSync(path).isFile()) return;
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    const fd = openSync(path, flags);
     try {
       const stat = fstatSync(fd);
       if (!stat.isFile()) return;
@@ -252,7 +253,7 @@ export function saveConfig(
     } finally {
       closeSync(fd);
     }
-    chmodSync(tempPath, 0o600);
+    if (process.platform !== 'win32') chmodSync(tempPath, 0o600);
     assertWritableConfigPath(directory, configPath, clientHomeDir);
     renameSync(tempPath, configPath);
   } finally {

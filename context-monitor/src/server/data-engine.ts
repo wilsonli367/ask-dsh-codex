@@ -73,7 +73,7 @@ function parseTranscript(text: string): ParsedTranscript {
   const transcript: ParsedTranscript = { title: "", turns: [], compactions: [], errors: [], externalLogPaths: [] };
   const externalLogPaths = new Set<string>();
   const logDeclaration =
-    /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*(\/[^\r\n"`<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
+    /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"`<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
   let previousTime = MISSING_TIME;
   let sawUserInput = false;
   let precededByError = false;

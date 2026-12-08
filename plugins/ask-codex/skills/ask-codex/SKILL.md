@@ -34,8 +34,8 @@ description: >-
 
 ## 执行注意事项
 
-1. 优先直接运行 `ask-codex ...`；若当前环境 `PATH` 未包含该命令，可直接执行脚本绝对路径 `~/.gemini/config/plugins/ask-codex/skills/ask-codex/scripts/ask-codex`。
-2. `ask-codex` 会调用本机 ChatGPT 桌面版内置或系统安装的 `codex` 并访问外部网络；如果在沙箱中遇到无法访问 `~/.ask-codex`、ChatGPT 应用或网络受限，需要按终端沙箱规则在沙箱外重新运行该命令。
+1. 优先直接运行 `ask-codex ...`；若当前环境 `PATH` 未包含该命令，可直接执行 `node ~/.gemini/config/plugins/ask-codex/skills/ask-codex/scripts/ask-codex.mjs ...`（macOS 也可直接执行 `scripts/ask-codex`，Windows 可执行 `scripts/ask-codex.cmd`）。
+2. `ask-codex` 会调用本机 ChatGPT 桌面版内置或系统安装的 `codex`（支持通过 `CODEX_BIN` 指定路径）并访问外部网络；如果在沙箱中遇到无法访问 `~/.ask-codex`、Codex 应用或网络受限，需要按终端沙箱规则在沙箱外重新运行该命令。
 3. 执行 `--review` 前确保目标目录是已至少提交过一次的 git 仓库。
 4. 如需追问或返工，从上次输出中提取 `会话ID:` 后的值，改用 `ask-codex --resume <会话ID> <目录> "追加"`。
 5. 本技能不含出图功能；生图需求仅使用反重力自带的生图能力（如 `image-generator`），不要派给 `ask-codex` 或 `ask-dsh`。

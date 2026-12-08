@@ -38,7 +38,9 @@ async function buildTarget({ target, title, outDir }) {
     minify: false,
     banner: { js: SERVER_BANNER },
   });
-  chmodSync(join(outDir, 'mcp-server.mjs'), 0o755);
+  if (process.platform !== 'win32') {
+    chmodSync(join(outDir, 'mcp-server.mjs'), 0o755);
+  }
 
   const uiRes = await esbuild.build({
     entryPoints: [join(ROOT, 'src/ui/app.ts')],

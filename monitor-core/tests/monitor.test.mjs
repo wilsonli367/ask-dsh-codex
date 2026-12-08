@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -19,9 +19,18 @@ import { ALL_WINDOWS_ID } from '../src/types.ts';
 
 const STARTED_AT = Date.parse('2026-12-07T12:00:00Z');
 
+const openTestDbs = new WeakMap();
+
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'ask-mon-test-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dbs = [];
+  openTestDbs.set(t, dbs);
+  t.after(() => {
+    for (const db of dbs) {
+      try { db.close(); } catch {}
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
   const baseDir = join(root, 'codex');
   const antigravityDir = join(root, 'agy');
   mkdirSync(join(baseDir, 'runs'), { recursive: true });
@@ -45,7 +54,9 @@ function writeTranscript(antigravityDir, id, ...steps) {
 
 function createConversationDb(t, antigravityDir, { wal = false } = {}) {
   const db = new DatabaseSync(join(antigravityDir, 'conversation_summaries.db'));
-  t.after(() => db.close());
+  const dbs = openTestDbs.get(t);
+  if (dbs) dbs.push(db);
+  else t.after(() => db.close());
   if (wal) db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
   db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, not_fully_idle INTEGER)');
   const insert = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)');
@@ -163,8 +174,12 @@ test('runs-store isolates dsh and sol and safely aborts verified process', async
     mkdirSync(join(solBase, 'runs'), { recursive: true });
 
     mkdirSync(join(root, 'bin'), { recursive: true });
-    const fakeDsh = join(root, 'bin', 'dsh');
-    symlinkSync(process.execPath, fakeDsh);
+    const fakeDsh = join(root, 'bin', process.platform === 'win32' ? 'dsh.exe' : 'dsh');
+    if (process.platform === 'win32') {
+      copyFileSync(process.execPath, fakeDsh);
+    } else {
+      symlinkSync(process.execPath, fakeDsh);
+    }
     const child = spawn(fakeDsh, ['-e', 'setTimeout(() => {}, 15000)'], {
       stdio: 'ignore',
     });
@@ -179,34 +194,36 @@ test('runs-store isolates dsh and sol and safely aborts verified process', async
 
     try {
       const startedAt = Date.now();
-      try {
-        execFileSync('ps', ['-p', String(child.pid), '-o', 'lstart=']);
-      } catch (error) {
-        if (error.code !== 'EPERM') throw error;
-        // Some macOS sandboxes disallow launching the system ps binary.
-        // Supply its output for these two real child processes and verify the actual signal below.
-        const processes = {
-          [child.pid]: { 'comm=': fakeDsh, 'command=': fakeDsh + ' -e script' },
-          [bogusChild.pid]: { 'comm=': process.execPath, 'command=': process.execPath + ' -e script -- dsh' },
-        };
-        const bin = join(root, 'bin');
-        writeFileSync(join(bin, 'processes.json'), JSON.stringify({ startedAt, processes }));
-        const stub = [
-          '#!/usr/bin/env node',
-          "const { startedAt, processes } = require('./processes.json');",
-          'const [, , , pid, , field] = process.argv;',
-          'const info = processes[pid];',
-          'if (!info) process.exit(1);',
-          'console.log(info[field] ?? new Date(startedAt).toUTCString());',
-          '',
-        ].join('\n');
-        writeFileSync(join(bin, 'ps'), stub, { mode: 0o700 });
-        const previousPath = process.env.PATH;
-        process.env.PATH = bin + ':' + (previousPath ?? '');
-        t.after(() => {
-          if (previousPath === undefined) delete process.env.PATH;
-          else process.env.PATH = previousPath;
-        });
+      if (process.platform !== 'win32') {
+        try {
+          execFileSync('ps', ['-p', String(child.pid), '-o', 'lstart=']);
+        } catch (error) {
+          if (error.code !== 'EPERM') throw error;
+          // Some macOS sandboxes disallow launching the system ps binary.
+          // Supply its output for these two real child processes and verify the actual signal below.
+          const processes = {
+            [child.pid]: { 'comm=': fakeDsh, 'command=': fakeDsh + ' -e script' },
+            [bogusChild.pid]: { 'comm=': process.execPath, 'command=': process.execPath + ' -e script -- dsh' },
+          };
+          const bin = join(root, 'bin');
+          writeFileSync(join(bin, 'processes.json'), JSON.stringify({ startedAt, processes }));
+          const stub = [
+            '#!/usr/bin/env node',
+            "const { startedAt, processes } = require('./processes.json');",
+            'const [, , , pid, , field] = process.argv;',
+            'const info = processes[pid];',
+            'if (!info) process.exit(1);',
+            'console.log(info[field] ?? new Date(startedAt).toUTCString());',
+            '',
+          ].join('\n');
+          writeFileSync(join(bin, 'ps'), stub, { mode: 0o700 });
+          const previousPath = process.env.PATH;
+          process.env.PATH = bin + ':' + (previousPath ?? '');
+          t.after(() => {
+            if (previousPath === undefined) delete process.env.PATH;
+            else process.env.PATH = previousPath;
+          });
+        }
       }
       writeFileSync(
         join(dshBase, 'runs', 'run-dsh-1.meta.json'),
@@ -253,10 +270,14 @@ test('runs-store isolates dsh and sol and safely aborts verified process', async
       );
       writeFileSync(join(solBase, 'runs', 'run-sol-1.events.jsonl'), '');
 
-      symlinkSync(
-        join(solBase, 'runs', 'run-sol-1.meta.json'),
-        join(dshBase, 'runs', 'link-escape.meta.json'),
-      );
+      try {
+        symlinkSync(
+          join(solBase, 'runs', 'run-sol-1.meta.json'),
+          join(dshBase, 'runs', 'link-escape.meta.json'),
+        );
+      } catch (err) {
+        if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+      }
 
       const dshRuns = listRuns('dsh', dshBase, 30, options);
       const solRuns = listRuns('codex', solBase, 30, options);
@@ -295,7 +316,12 @@ test('runs-store isolates dsh and sol and safely aborts verified process', async
 
       const goodAbort = await abortRun('dsh', 'run-dsh-1', dshBase);
       assert.equal(goodAbort.ok, true, goodAbort.message);
-      assert.deepEqual(await childExit, [null, 'SIGTERM']);
+      const [exitCode, exitSignal] = await childExit;
+      if (process.platform === 'win32') {
+        assert.ok(exitCode !== 0 || exitSignal !== null);
+      } else {
+        assert.deepEqual([exitCode, exitSignal], [null, 'SIGTERM']);
+      }
 
       const detail = await getRunDetail('dsh', 'run-dsh-1', dshBase, options);
       assert.equal(detail?.summary.status, 'aborted');
@@ -345,7 +371,13 @@ test('collectWorkdirDiff ignores poisoned GIT_DIR and diffs tracked + untracked 
 
   const outsideSecret = join(root, 'outside.txt');
   writeFileSync(outsideSecret, 'TOP_SECRET_OUTSIDE\n');
-  symlinkSync(outsideSecret, join(repo, 'escape-link.txt'));
+  let createdEscapeLink = false;
+  try {
+    symlinkSync(outsideSecret, join(repo, 'escape-link.txt'));
+    createdEscapeLink = true;
+  } catch (err) {
+    if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+  }
 
   const prevGitDir = process.env.GIT_DIR;
   process.env.GIT_DIR = join(repo, '.git');
@@ -355,11 +387,13 @@ test('collectWorkdirDiff ignores poisoned GIT_DIR and diffs tracked + untracked 
 
     const repoRes = await collectWorkdirDiff(repo);
     assert.equal(repoRes.isGitRepo, true);
-    assert.equal(repoRes.totalFiles, 3);
+    assert.equal(repoRes.totalFiles, createdEscapeLink ? 3 : 2);
     assert.ok(repoRes.files.some((f) => f.path === 'a.txt' && f.patch.includes('+v2')));
     assert.ok(repoRes.files.some((f) => f.path === 'new.txt' && f.patch.includes('+hello')));
-    const linkEntry = repoRes.files.find((f) => f.path === 'escape-link.txt');
-    assert.ok(linkEntry && !linkEntry.patch.includes('TOP_SECRET_OUTSIDE'));
+    if (createdEscapeLink) {
+      const linkEntry = repoRes.files.find((f) => f.path === 'escape-link.txt');
+      assert.ok(linkEntry && !linkEntry.patch.includes('TOP_SECRET_OUTSIDE'));
+    }
   } finally {
     if (prevGitDir === undefined) delete process.env.GIT_DIR;
     else process.env.GIT_DIR = prevGitDir;
@@ -518,7 +552,7 @@ test('historical attribution trusts command output and refreshes its transcript 
   const logs = join(root, "logs with 'spaces'");
   mkdirSync(logs);
   const alias = join(root, 'alias');
-  symlinkSync(logs, alias);
+  symlinkSync(logs, alias, process.platform === 'win32' ? 'junction' : 'dir');
   const realLog = join(logs, 'old.log');
   // The log need not exist when the parent resolves through a symlink.
   writeRun(baseDir, 'old', { logPath: join(alias, 'old.log') });
@@ -583,8 +617,15 @@ test('SQLite snapshots see uncheckpointed WAL changes, leave the source untouche
   assert.deepEqual(source.map(([name]) => name), ['conversation_summaries.db', 'conversation_summaries.db-shm', 'conversation_summaries.db-wal']);
   assert.ok(source[2][2].length > 32);
   const previousTmpDir = process.env.TMPDIR;
+  const previousTemp = process.env.TEMP;
+  const previousTmp = process.env.TMP;
   const previousAgyDir = process.env.AGY_DATA_DIR;
-  process.env.TMPDIR = snapshotsDir;
+  const setTemp = (dir) => {
+    process.env.TMPDIR = dir;
+    process.env.TEMP = dir;
+    process.env.TMP = dir;
+  };
+  setTemp(snapshotsDir);
   process.env.AGY_DATA_DIR = antigravityDir;
   try {
     assert.equal(defaultAntigravityDir(), antigravityDir);
@@ -594,12 +635,12 @@ test('SQLite snapshots see uncheckpointed WAL changes, leave the source untouche
     assert.deepEqual(before(), source);
     assert.deepEqual(readdirSync(snapshotsDir), []);
 
-    process.env.TMPDIR = antigravityDir;
+    setTemp(antigravityDir);
     const protectedDir = await getMonitorSnapshot('codex', options);
     assert.equal(protectedDir.activeWindowId, ALL_WINDOWS_ID);
     assert.deepEqual(readdirSync(antigravityDir).sort(), source.map(([name]) => name));
     assert.deepEqual(before(), source);
-    process.env.TMPDIR = snapshotsDir;
+    setTemp(snapshotsDir);
 
     const fallbackDir = join(root, 'fallback');
     const title = '界'.repeat(60);
@@ -625,6 +666,10 @@ test('SQLite snapshots see uncheckpointed WAL changes, leave the source untouche
   } finally {
     if (previousTmpDir === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = previousTmpDir;
+    if (previousTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = previousTemp;
+    if (previousTmp === undefined) delete process.env.TMP;
+    else process.env.TMP = previousTmp;
     if (previousAgyDir === undefined) delete process.env.AGY_DATA_DIR;
     else process.env.AGY_DATA_DIR = previousAgyDir;
   }
@@ -686,6 +731,15 @@ test('run detail prefers metadata and recovers only nearby target command prompt
   const alphaDetail = await getRunDetail('codex', 'alpha-work', baseDir, options);
   assert.equal(alphaDetail.prompt, 'alpha work prompt');
   assert.equal(alphaDetail.promptSource, 'transcript');
+
+  // Windows .cmd / node .mjs invocations and drive paths should also recover prompts cleanly.
+  writeRun(baseDir, 'win-dsh', { target: 'dsh', agyConversationId: 'win-conv', mode: 'work', workdir: 'C:\\proj\\demo', startedAt: STARTED_AT });
+  writeTranscript(antigravityDir, 'win-conv',
+    codexCall(500, 'ask-dsh.cmd C:\\proj\\demo "在 Windows 上修好路径解析"'),
+  );
+  const winDshDetail = await getRunDetail('dsh', 'win-dsh', baseDir, options);
+  assert.equal(winDshDetail.prompt, '在 Windows 上修好路径解析');
+  assert.equal(winDshDetail.promptSource, 'transcript');
 });
 
 test('payload limits preserve the selected window, first fifteen windows and prompt provenance', async (t) => {
@@ -750,8 +804,10 @@ for (const target of ['codex', 'dsh']) {
     assert.throws(() => lstatSync(baseDir), { code: 'ENOENT' });
 
     assert.deepEqual(saveConfig(target, input, baseDir, clientHomeDir), { ...initial, config });
-    assert.equal(statSync(baseDir).mode & 0o777, 0o700);
-    assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(baseDir).mode & 0o777, 0o700);
+      assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    }
     assert.equal(readFileSync(configPath, 'utf8'), JSON.stringify(config, null, 2) + '\n');
     assert.deepEqual(loadConfig(target, baseDir), config);
 
@@ -763,7 +819,9 @@ for (const target of ['codex', 'dsh']) {
     };
     saveConfig(target, nextConfig, baseDir, clientHomeDir);
     assert.notEqual(statSync(configPath).ino, originalInode);
-    assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    }
     assert.deepEqual(loadConfig(target, baseDir), nextConfig);
     assert.deepEqual(readdirSync(baseDir), ['config.json']);
 
@@ -861,26 +919,35 @@ test('config-store rejects symlink writes and preserves the links on read and re
   mkdirSync(outside);
   writeFileSync(outsideConfig, raw);
   const configPath = join(baseDir, 'config.json');
-  symlinkSync(outsideConfig, configPath);
+  let canFileSymlink = false;
+  try {
+    symlinkSync(outsideConfig, configPath);
+    canFileSymlink = true;
+  } catch (err) {
+    if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+  }
   const linkedDir = join(root, 'linked-monitor');
-  symlinkSync(outside, linkedDir, 'dir');
+  symlinkSync(outside, linkedDir, process.platform === 'win32' ? 'junction' : 'dir');
 
-  for (const directory of [baseDir, linkedDir + '/']) {
+  const symlinkDirs = canFileSymlink ? [baseDir, linkedDir + '/'] : [linkedDir + '/'];
+  for (const directory of symlinkDirs) {
     assert.deepEqual(loadConfig('codex', directory), defaultConfigs.codex);
     assert.throws(() => saveConfig('codex', defaultConfigs.codex, directory, clientHomeDir), /配置文件|配置目录/);
     assert.throws(() => resetConfig('codex', directory, clientHomeDir), /配置文件|配置目录/);
   }
-  assert.ok(lstatSync(configPath).isSymbolicLink());
+  if (canFileSymlink) assert.ok(lstatSync(configPath).isSymbolicLink());
   assert.ok(lstatSync(linkedDir).isSymbolicLink());
   assert.equal(readFileSync(outsideConfig, 'utf8'), raw);
   assert.deepEqual(readdirSync(outside), ['config.json']);
 
-  rmSync(configPath);
-  symlinkSync(join(outside, 'missing.json'), configPath);
-  assert.throws(() => saveConfig('dsh', defaultConfigs.dsh, baseDir, clientHomeDir), /符号链接/);
-  assert.throws(() => resetConfig('dsh', baseDir, clientHomeDir), /符号链接/);
-  assert.ok(lstatSync(configPath).isSymbolicLink());
-  assert.deepEqual(readdirSync(baseDir).sort(), ['config.json', 'runs']);
+  if (canFileSymlink) {
+    rmSync(configPath);
+    symlinkSync(join(outside, 'missing.json'), configPath);
+    assert.throws(() => saveConfig('dsh', defaultConfigs.dsh, baseDir, clientHomeDir), /符号链接/);
+    assert.throws(() => resetConfig('dsh', baseDir, clientHomeDir), /符号链接/);
+    assert.ok(lstatSync(configPath).isSymbolicLink());
+    assert.deepEqual(readdirSync(baseDir).sort(), ['config.json', 'runs']);
+  }
 
   // Protected native dirs (direct, nested, or reached via an ancestor symlink) must reject both save and reset.
   mkdirSync(clientHomeDir, { recursive: true });
@@ -889,7 +956,7 @@ test('config-store rejects symlink writes and preserves the links on read and re
   const nestedReal = join(clientHomeDir, 'sub');
   mkdirSync(nestedReal);
   const parentLink = join(root, 'parent-link');
-  symlinkSync(clientHomeDir, parentLink, 'dir');
+  symlinkSync(clientHomeDir, parentLink, process.platform === 'win32' ? 'junction' : 'dir');
   for (const forbidden of [clientHomeDir, nestedReal, join(parentLink, 'sub'), join(parentLink, 'new-child')]) {
     assert.throws(() => saveConfig('dsh', defaultConfigs.dsh, forbidden, clientHomeDir), /受保护/);
     assert.throws(() => resetConfig('dsh', forbidden, clientHomeDir), /受保护/);
@@ -1273,11 +1340,19 @@ for (const cfg of [
       assert.throws(() => lstatSync(configPath), { code: 'ENOENT' });
       assert.deepEqual(await call(getConfigTool), initial);
 
-      symlinkSync(htmlPath, configPath);
-      const failedWrite = await client.callTool({ name: saveConfigTool, arguments: config });
-      assert.equal(failedWrite.isError, true);
-      assert.match(failedWrite.content[0].text, /符号链接/);
-      assert.deepEqual(await call(getConfigTool), initial);
+      let createdConfigSymlink = false;
+      try {
+        symlinkSync(htmlPath, configPath);
+        createdConfigSymlink = true;
+      } catch (err) {
+        if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+      }
+      if (createdConfigSymlink) {
+        const failedWrite = await client.callTool({ name: saveConfigTool, arguments: config });
+        assert.equal(failedWrite.isError, true);
+        assert.match(failedWrite.content[0].text, /符号链接/);
+        assert.deepEqual(await call(getConfigTool), initial);
+      }
 
       if (cfg.target === 'codex') {
         const byWindow = await call(cfg.openTool, { conversationId: 'agent-A' });

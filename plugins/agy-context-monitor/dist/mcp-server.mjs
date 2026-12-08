@@ -37501,10 +37501,11 @@ function canonicalPath(targetPath) {
   for (; ; ) {
     try {
       const real = realpathSync(cursor);
-      return trailing.length ? join(real, ...trailing.reverse()) : real;
+      const result = trailing.length ? join(real, ...trailing.reverse()) : real;
+      return process.platform === "win32" ? result.toLowerCase() : result;
     } catch {
       const parent = dirname(cursor);
-      if (parent === cursor) return abs;
+      if (parent === cursor) return process.platform === "win32" ? abs.toLowerCase() : abs;
       trailing.push(cursor.slice(parent.length).replace(/^[\\/]+/, ""));
       cursor = parent;
     }
@@ -38128,7 +38129,7 @@ function userTitle(content) {
 function parseTranscript(text) {
   const transcript = { title: "", turns: [], compactions: [], errors: [], externalLogPaths: [] };
   const externalLogPaths = /* @__PURE__ */ new Set();
-  const logDeclaration = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*(\/[^\r\n"`<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
+  const logDeclaration = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"`<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
   let previousTime = MISSING_TIME;
   let sawUserInput = false;
   let precededByError = false;

@@ -1,6 +1,6 @@
 # ask-dsh-codex
 
-适用于 **Google Antigravity (macOS)** 的 AI 团队派单与上下文监控三件套插件包，包含：
+适用于 **Google Antigravity (macOS / Windows)** 的 AI 团队派单与上下文监控三件套插件包，包含：
 
 - **`ask-dsh`**：调用本机 **DeepSeek Harness (`dsh`)** 执行写代码、续聊、只读终审与联网调研，带独立右侧栏 **`DSH 监控`** 看板（支持按 Antigravity 主窗口严格隔离、查看与一键复制派单提示词）。
 - **`ask-codex`**：调用本机 **Codex CLI (`codex`)** 执行写代码、续聊、只读终审与联网调研，带独立右侧栏 **`Codex 监控`** 看板（支持按 Antigravity 主窗口严格隔离、查看与一键复制派单提示词）。
@@ -12,16 +12,18 @@
 
 ---
 
-## 环境前提（macOS）
+## 环境前提（macOS / Windows）
 
 1. 已安装 **Google Antigravity** 桌面端。
-2. 已安装 `node`（推荐 Node 20+；若已安装 DeepSeek Harness 桌面版也会自带一份 Node）。
-3. **使用 `ask-dsh`**：已安装并登录 **DeepSeek Harness** 桌面版（或设置环境变量 `DEEPSEEK_API_KEY`）。
-4. **使用 `ask-codex`**：已安装并登录 **ChatGPT** 桌面版（含 Codex CLI）。
+2. 已安装 `node`（推荐 Node 22+；若已安装 DeepSeek Harness 桌面版也会自带一份 Node）。
+3. **使用 `ask-dsh`**：已安装并登录 **DeepSeek Harness** 桌面版（macOS `/Applications/DeepSeek Harness.app` 或 Windows `%LOCALAPPDATA%\Programs\DeepSeek Harness`，也可设置 `DSH_BIN` / `DEEPSEEK_API_KEY`）。
+4. **使用 `ask-codex`**：macOS 已安装并登录 **ChatGPT** 桌面版，或 Windows / macOS 已安装 **Codex CLI**（如 `npm i -g @openai/codex` 并执行 `codex login`，也可设置 `CODEX_BIN`）。
 
 ---
 
 ## 一键安装
+
+### macOS
 
 ```bash
 git clone https://github.com/wilsonli367/ask-dsh-codex.git
@@ -30,10 +32,21 @@ chmod +x install.sh
 ./install.sh
 ```
 
-如果需要把你现有的 `~/.gemini/GEMINI.md` 一并替换为本仓库的总指挥协作规则模板（会自动备份原文件），请执行：
+### Windows (PowerShell)
+
+```powershell
+git clone https://github.com/wilsonli367/ask-dsh-codex.git
+cd ask-dsh-codex
+.\install.ps1
+# 或直接用 Node 跨平台安装：
+# node .\install.mjs
+```
+
+如果需要把你现有的 `~/.gemini/GEMINI.md` 一并替换为本仓库的总指挥协作规则模板（会自动备份原文件），请附加 `--with-rules`（不想初始化规则文件可附加 `--no-rules`）：
 
 ```bash
-./install.sh --with-rules
+./install.sh --with-rules        # macOS
+.\install.ps1 --with-rules       # Windows
 ```
 
 安装后在终端执行连通性自检：
@@ -76,7 +89,9 @@ ask-codex --check
 ## 目录说明
 
 ```text
-├── install.sh                    # macOS 一键安装脚本（三件套 + 技能 + 命令）
+├── install.mjs                   # 跨平台一键安装脚本（macOS / Windows / Linux）
+├── install.ps1                   # Windows PowerShell 安装入口
+├── install.sh                    # macOS / Linux 一键安装脚本（三件套 + 技能 + 命令）
 ├── plugins/
 │   ├── ask-dsh/                  # ask-dsh 插件（含预编译 dist/）
 │   ├── ask-codex/                # ask-codex 插件（含预编译 dist/）

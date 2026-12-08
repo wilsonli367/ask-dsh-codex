@@ -1000,7 +1000,7 @@ test("historical lookup accepts canonical paths in command output and system mes
   const failedDshLog = join(dshDir, "exited.log");
   writeRun(dshDir, "exited", { startedAt: timestamp(-30 * day), logPath: failedDshLog });
   const aliasDir = join(antigravityDir, "log-alias");
-  symlinkSync(codexDir, aliasDir);
+  symlinkSync(codexDir, aliasDir, process.platform === "win32" ? "junction" : "dir");
   writeTranscript(antigravityDir, "history", [
     { type: "GENERIC", content: `Created At: earlier\r\nCommand output:\r\n  过程日志: ${join(aliasDir, "output.log")}\r\n过程日志: ${log("output")}` },
     { type: "GENERIC", content: `Command exited with code 1\nDeepSeek 运行失败, 日志: ${failedDshLog}` },
@@ -1133,7 +1133,7 @@ test("read-only path guard catches ..cache subfolders, runtime symlink swaps, an
   const symlinkDir = join(dirname(dataDir), "swapped-data-dir");
   const innerTarget = join(antigravityDir, "inner-target");
   mkdirSync(innerTarget, { recursive: true });
-  symlinkSync(innerTarget, symlinkDir);
+  symlinkSync(innerTarget, symlinkDir, process.platform === "win32" ? "junction" : "dir");
   assert.throws(
     () => saveSettings(symlinkDir, DEFAULT_SETTINGS, antigravityDir),
     /outside Antigravity data directory/,
@@ -1142,7 +1142,7 @@ test("read-only path guard catches ..cache subfolders, runtime symlink swaps, an
 
   const externalSymlink = join(dirname(dataDir), "swapped-external-dir");
   mkdirSync(codexDir);
-  symlinkSync(codexDir, externalSymlink);
+  symlinkSync(codexDir, externalSymlink, process.platform === "win32" ? "junction" : "dir");
   assert.throws(
     () => saveSettings(externalSymlink, DEFAULT_SETTINGS, antigravityDir, codexDir),
     /outside ask-codex and ask-dsh data directories/,

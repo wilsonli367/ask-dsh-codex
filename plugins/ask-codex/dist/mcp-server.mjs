@@ -28890,17 +28890,22 @@ function readConversations(antigravityDir) {
   }
   return conversations;
 }
+function pathKey(path) {
+  return process.platform === "win32" ? path.toLowerCase() : path;
+}
 function normalizeLogPath(path) {
-  if (!isAbsolute(path)) return void 0;
+  if (!isAbsolute(path) && !/^[A-Za-z]:[\\/]/.test(path)) return void 0;
+  let resolved;
   try {
-    return realpathSync(path);
+    resolved = realpathSync(path);
   } catch {
     try {
-      return join(realpathSync(dirname(path)), basename(path));
+      resolved = join(realpathSync(dirname(path)), basename(path));
     } catch {
-      return resolve(path);
+      resolved = resolve(path);
     }
   }
+  return pathKey(resolved);
 }
 function userTitle(content) {
   const request = content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1];
@@ -28935,15 +28940,21 @@ function collectLogPaths(type, content, paths) {
   if (!head && (type === "GENERIC" || heads.length)) return;
   const rawOutput = head ? scanContent.slice(head.index + head[0].length) : scanContent;
   const headerRegion = rawOutput.split(/\r?\n/).slice(0, 8).join("\n");
-  const pathPattern = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*(\/[^\r\n"\x60<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
+  const pathPattern = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"\x60<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
   for (const match of headerRegion.matchAll(pathPattern)) {
     const logPath = normalizeLogPath(match[1]);
     if (logPath) paths.add(logPath);
   }
 }
+function matchCliTarget(word) {
+  const base = (word.split(/[\\/]/).pop() || "").replace(/\.(?:cmd|exe|bat|mjs)$/i, "").toLowerCase();
+  if (base === "ask-codex") return "codex";
+  if (base === "ask-dsh") return "dsh";
+  return void 0;
+}
 function collectCommands(line, timestamp, commands) {
   if (!line.includes("ask-codex") && !line.includes("ask-dsh")) return;
-  const token = /[ \t\r]+|[;\n|&]+|[<>]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\;|&<>])+/gy;
+  const token = /[ \t\r]+|[;\n|&]+|[<>]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s'"\\;|&<>$`\n]|[^\s'"\\;|&<>]|\\)+/gy;
   let words = [];
   let redirected = false;
   const record2 = () => {
@@ -28951,9 +28962,17 @@ function collectCommands(line, timestamp, commands) {
     let index = 0;
     if (words[index] === "env") index++;
     while (/^[A-Za-z_]\w*=/.test(words[index] ?? "")) index++;
-    const executable = basename(words[index] ?? "");
-    if (executable === "ask-codex" || executable === "ask-dsh") {
-      commands.push({ target: executable === "ask-codex" ? "codex" : "dsh", timestamp, args: words.slice(index + 1) });
+    const direct = matchCliTarget(words[index] ?? "");
+    if (direct) {
+      commands.push({ target: direct, timestamp, args: words.slice(index + 1) });
+      return;
+    }
+    const launcher = (words[index] ?? "").split(/[\\/]/).pop()?.replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
+    if (launcher === "node" && index + 1 < words.length) {
+      const viaNode = matchCliTarget(words[index + 1] ?? "");
+      if (viaNode) {
+        commands.push({ target: viaNode, timestamp, args: words.slice(index + 2) });
+      }
     }
   };
   let consumed = 0;
@@ -28972,7 +28991,7 @@ function collectCommands(line, timestamp, commands) {
         record2();
         return;
       }
-      const value = word.replace(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/g, (_2, single, double, escaped) => {
+      const value = word.replace(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s'"\\;|&<>$`\n])/g, (_2, single, double, escaped) => {
         if (single !== void 0) return single;
         if (double === void 0) return escaped === "\n" ? "" : escaped;
         return double.replace(/\\([\\$"\x60]|\n)/g, (_escape, char) => char === "\n" ? "" : char);
@@ -29181,7 +29200,7 @@ function parseCommandShape(args) {
     promptArg = args[1];
   }
   const prompt = promptArg?.trim();
-  if (!prompt || /^-{1,2}\S+$/.test(prompt) || /^(?:\/|~\/|\.{1,2}(?:\/|$))[^\r\n]*$/.test(prompt)) {
+  if (!prompt || /^-{1,2}\S+$/.test(prompt) || /^(?:\/|~[\\/]|[A-Za-z]:[\\/]|\.{1,2}(?:[\\/]|$))[^\r\n]*$/.test(prompt)) {
     return { mode, workdir: workdirArg };
   }
   return { mode, workdir: workdirArg, prompt };
@@ -29191,7 +29210,7 @@ function recoverPromptFromTranscript(conversationId, target, mode, startedAt, an
   if (!conversationId || conversationId === "." || conversationId === ".." || basename(conversationId) !== conversationId) return void 0;
   const transcript = readTranscript(transcriptPath(resolve(antigravityDir, "brain"), conversationId));
   const normalizedTargetMode = mode.trim().toLowerCase() || "work";
-  const normalizedWorkdir = workdir ? normalizeLogPath(workdir) ?? resolve(workdir) : void 0;
+  const normalizedWorkdir = workdir ? normalizeLogPath(workdir) ?? pathKey(resolve(workdir)) : void 0;
   let nearestPrompt;
   let nearestDistance = PROMPT_TIME_MARGIN_MS;
   for (const command of transcript?.commands ?? []) {
@@ -29201,8 +29220,8 @@ function recoverPromptFromTranscript(conversationId, target, mode, startedAt, an
     const shape = parseCommandShape(command.args);
     if (!shape || !shape.prompt) continue;
     if (shape.mode === "check" || shape.mode !== normalizedTargetMode) continue;
-    if (normalizedWorkdir && shape.workdir && isAbsolute(shape.workdir)) {
-      const cmdDir = normalizeLogPath(shape.workdir) ?? resolve(shape.workdir);
+    if (normalizedWorkdir && shape.workdir && (isAbsolute(shape.workdir) || /^[A-Za-z]:[\\/]/.test(shape.workdir))) {
+      const cmdDir = normalizeLogPath(shape.workdir) ?? pathKey(resolve(shape.workdir));
       if (cmdDir !== normalizedWorkdir) continue;
     }
     nearestPrompt = shape.prompt;
@@ -29269,6 +29288,8 @@ function runGit(workdir, args, timeoutMs = 4e3) {
         "-c",
         "core.fsmonitor=false",
         "-c",
+        "core.quotePath=false",
+        "-c",
         "diff.external=",
         ...args
       ],
@@ -29306,7 +29327,9 @@ function previewUntracked(workdir, relPath) {
     if (!lst.isFile()) return { patch: "(\u76EE\u5F55\u6216\u975E\u666E\u901A\u6587\u4EF6)", truncated: false };
     const rootReal = realpathSync2(workdir);
     const fileReal = realpathSync2(full);
-    if (!fileReal.startsWith(rootReal + sep2)) return { patch: "(\u8D8A\u754C\u8DEF\u5F84\u5DF2\u8DF3\u8FC7)", truncated: false };
+    const rootPrefix = rootReal.endsWith(sep2) ? rootReal : rootReal + sep2;
+    const inside = process.platform === "win32" ? fileReal.toLowerCase().startsWith(rootPrefix.toLowerCase()) : fileReal.startsWith(rootPrefix);
+    if (!inside) return { patch: "(\u8D8A\u754C\u8DEF\u5F84\u5DF2\u8DF3\u8FC7)", truncated: false };
     if (lst.size > MAX_UNTRACKED_BYTES) {
       const buf2 = readFileSync2(fileReal).subarray(0, MAX_UNTRACKED_BYTES);
       return {
@@ -29788,6 +29811,13 @@ function isRealDir(dirPath) {
     return false;
   }
 }
+function isWithinDir(rootReal, fileReal) {
+  const prefix = rootReal.endsWith(sep3) ? rootReal : rootReal + sep3;
+  if (process.platform === "win32") {
+    return fileReal.toLowerCase().startsWith(prefix.toLowerCase());
+  }
+  return fileReal.startsWith(prefix);
+}
 function readTextWithinDir(rootDir, candidatePath) {
   try {
     if (!isRealDir(rootDir)) return "";
@@ -29795,7 +29825,7 @@ function readTextWithinDir(rootDir, candidatePath) {
     const lst = lstatSync2(candidatePath);
     if (lst.isSymbolicLink() || !lst.isFile()) return "";
     const fileReal = realpathSync3(candidatePath);
-    if (!fileReal.startsWith(rootReal + sep3)) return "";
+    if (!isWithinDir(rootReal, fileReal)) return "";
     return readFileSync3(fileReal, "utf8");
   } catch {
     return "";
@@ -29943,16 +29973,68 @@ async function getMonitorSnapshot(target, options = {}) {
     explicitWindow: options.explicitWindow ?? view.windowRequested
   };
 }
+function extractExeBaseName(raw) {
+  const stripped = raw.trim().replace(/^["']|["']$/g, "");
+  const base = (stripped.split(/[\\/]/).pop() || "").trim();
+  return base.replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
+}
+function firstCommandToken(fullCmd) {
+  const trimmed2 = fullCmd.trim();
+  if (!trimmed2) return "";
+  if (trimmed2.startsWith('"')) {
+    const end = trimmed2.indexOf('"', 1);
+    return end > 1 ? trimmed2.slice(1, end) : trimmed2.slice(1);
+  }
+  return trimmed2.split(/\s+/)[0] || "";
+}
 function matchesTargetExecutable(comm, fullCmd, target) {
   if (!fullCmd || fullCmd.includes("mcp-server.mjs")) return false;
-  const binName = (comm.split("/").pop() || "").trim();
-  const argv0Name = (fullCmd.split(/\s+/)[0]?.split("/").pop() || "").trim();
+  const binName = extractExeBaseName(comm);
+  const argv0Name = extractExeBaseName(firstCommandToken(fullCmd));
+  const normalizedCmd = fullCmd.replace(/\\/g, "/").toLowerCase();
   if (target === "dsh") {
-    return binName === "dsh" || binName === "ask-dsh" || argv0Name === "dsh" || argv0Name === "ask-dsh" || fullCmd.includes("/cli/bin/dsh");
+    return binName === "dsh" || binName === "ask-dsh" || argv0Name === "dsh" || argv0Name === "ask-dsh" || normalizedCmd.includes("/cli/bin/dsh") || normalizedCmd.includes("dsh-desktop-host/lib/cli.js") || normalizedCmd.includes("/scripts/ask-dsh.mjs");
   }
-  return binName === "codex" || binName === "ask-codex" || argv0Name === "codex" || argv0Name === "ask-codex" || fullCmd.includes("/CodexCLI.app/Contents/MacOS/codex");
+  return binName === "codex" || binName === "ask-codex" || argv0Name === "codex" || argv0Name === "ask-codex" || normalizedCmd.includes("/codexcli.app/contents/macos/codex") || normalizedCmd.includes("/@openai/codex/bin/codex.js") || normalizedCmd.includes("/scripts/ask-codex.mjs");
 }
 function getProcessInfo(pid) {
+  if (process.platform === "win32") {
+    return new Promise((resolve4) => {
+      const psScript = [
+        `$p = Get-CimInstance Win32_Process -Filter "ProcessId = ${Math.floor(pid)}" -ErrorAction SilentlyContinue`,
+        "if ($p) {",
+        "  $ms = if ($p.CreationDate) { [int64]([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() } else { $null }",
+        "  [PSCustomObject]@{ comm = [string]$p.Name; command = [string]$p.CommandLine; startedAtMs = $ms } | ConvertTo-Json -Compress",
+        "}"
+      ].join("; ");
+      try {
+        execFile2(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-Command", psScript],
+          { timeout: 4e3, windowsHide: true },
+          (err, stdout) => {
+            if (err || !stdout.trim()) {
+              resolve4({ comm: "", command: "", startedAtMs: null });
+              return;
+            }
+            try {
+              const parsed = JSON.parse(stdout.trim());
+              const startedAtMs = typeof parsed.startedAtMs === "number" && Number.isFinite(parsed.startedAtMs) ? parsed.startedAtMs : null;
+              resolve4({
+                comm: typeof parsed.comm === "string" ? parsed.comm.trim() : "",
+                command: typeof parsed.command === "string" ? parsed.command.trim() : "",
+                startedAtMs
+              });
+            } catch {
+              resolve4({ comm: "", command: "", startedAtMs: null });
+            }
+          }
+        );
+      } catch {
+        resolve4({ comm: "", command: "", startedAtMs: null });
+      }
+    });
+  }
   return new Promise((resolve4) => {
     try {
       execFile2("ps", ["-p", String(pid), "-o", "lstart="], { timeout: 2e3 }, (lErr, lOut) => {
@@ -29979,11 +30061,32 @@ function getProcessInfo(pid) {
   });
 }
 function killChildren(pid) {
+  if (process.platform === "win32") return Promise.resolve();
   return new Promise((resolve4) => {
     try {
       execFile2("pkill", ["-TERM", "-P", String(pid)], { timeout: 2e3 }, () => resolve4());
     } catch {
       resolve4();
+    }
+  });
+}
+function terminateWindowsTree(pid) {
+  return new Promise((resolve4) => {
+    try {
+      execFile2("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 4e3, windowsHide: true }, (err, _out, stderr) => {
+        if (!err) {
+          resolve4({ ok: true });
+          return;
+        }
+        const msg = `${stderr || err.message || ""}`.trim();
+        if (!isPidAlive(pid) || /not found|没有找到进程/i.test(msg)) {
+          resolve4({ ok: false, notFound: true });
+          return;
+        }
+        resolve4({ ok: false, error: msg });
+      });
+    } catch (err) {
+      resolve4({ ok: false, error: err?.message || "taskkill failed" });
     }
   });
 }
@@ -30019,17 +30122,31 @@ async function abortRun(target, runId, baseDir = defaultBaseDir(target)) {
     }
     return { ok: false, message: "\u8FDB\u7A0B\u8EAB\u4EFD\u6216\u542F\u52A8\u65F6\u95F4\u6821\u9A8C\u672A\u901A\u8FC7\uFF0C\u5DF2\u62D2\u7EDD\u4E2D\u6B62\u64CD\u4F5C" };
   }
-  await killChildren(meta.pid);
-  try {
-    process.kill(meta.pid, "SIGTERM");
-  } catch (err) {
-    const code = err?.code;
-    if (code !== "ESRCH") {
-      return { ok: false, message: `\u4E2D\u6B62\u5931\u8D25: ${err?.message || code}` };
+  if (process.platform === "win32") {
+    const res = await terminateWindowsTree(meta.pid);
+    if (!res.ok) {
+      if (res.notFound) {
+        const latest = readJsonWithinDir(runsDir, metaPath);
+        if (latest && latest.status !== "running") {
+          return { ok: false, message: "\u8BE5\u4EFB\u52A1\u5DF2\u5148\u4E00\u6B65\u7ED3\u675F" };
+        }
+      } else {
+        return { ok: false, message: `\u4E2D\u6B62\u5931\u8D25: ${res.error || "unknown error"}` };
+      }
     }
-    const latest = readJsonWithinDir(runsDir, metaPath);
-    if (latest && latest.status !== "running") {
-      return { ok: false, message: "\u8BE5\u4EFB\u52A1\u5DF2\u5148\u4E00\u6B65\u7ED3\u675F" };
+  } else {
+    await killChildren(meta.pid);
+    try {
+      process.kill(meta.pid, "SIGTERM");
+    } catch (err) {
+      const code = err?.code;
+      if (code !== "ESRCH") {
+        return { ok: false, message: `\u4E2D\u6B62\u5931\u8D25: ${err?.message || code}` };
+      }
+      const latest = readJsonWithinDir(runsDir, metaPath);
+      if (latest && latest.status !== "running") {
+        return { ok: false, message: "\u8BE5\u4EFB\u52A1\u5DF2\u5148\u4E00\u6B65\u7ED3\u675F" };
+      }
     }
   }
   persistAbortedMetaIfRunning(runsDir, metaPath, runId, target);
@@ -30048,7 +30165,7 @@ function persistAbortedMetaIfRunning(runsDir, metaPath, runId, target) {
       endedAt: Date.now()
     };
     writeFileSync(metaPath, JSON.stringify(updated, null, 2) + "\n", { encoding: "utf8", mode: 384 });
-    chmodSync(metaPath, 384);
+    if (process.platform !== "win32") chmodSync(metaPath, 384);
   } catch {
   }
 }
@@ -30104,7 +30221,8 @@ function statIfExists(path) {
 function readRegularFile(path, maxBytes) {
   try {
     if (!lstatSync3(path).isFile()) return;
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    const fd = openSync(path, flags);
     try {
       const stat = fstatSync(fd);
       if (!stat.isFile()) return;
@@ -30249,7 +30367,7 @@ function saveConfig(target, input, baseDir = defaultBaseDir(target), clientHomeD
     } finally {
       closeSync(fd);
     }
-    chmodSync2(tempPath, 384);
+    if (process.platform !== "win32") chmodSync2(tempPath, 384);
     assertWritableConfigPath(directory, configPath, clientHomeDir);
     renameSync(tempPath, configPath);
   } finally {

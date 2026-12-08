@@ -53,6 +53,14 @@ function isRealDir(dirPath: string): boolean {
   }
 }
 
+function isWithinDir(rootReal: string, fileReal: string): boolean {
+  const prefix = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+  if (process.platform === 'win32') {
+    return fileReal.toLowerCase().startsWith(prefix.toLowerCase());
+  }
+  return fileReal.startsWith(prefix);
+}
+
 function readTextWithinDir(rootDir: string, candidatePath: string): string {
   try {
     if (!isRealDir(rootDir)) return '';
@@ -60,7 +68,7 @@ function readTextWithinDir(rootDir: string, candidatePath: string): string {
     const lst = lstatSync(candidatePath);
     if (lst.isSymbolicLink() || !lst.isFile()) return '';
     const fileReal = realpathSync(candidatePath);
-    if (!fileReal.startsWith(rootReal + sep)) return '';
+    if (!isWithinDir(rootReal, fileReal)) return '';
     return readFileSync(fileReal, 'utf8');
   } catch {
     return '';
@@ -305,17 +313,36 @@ export async function getMonitorSnapshot(
   };
 }
 
+function extractExeBaseName(raw: string): string {
+  const stripped = raw.trim().replace(/^["']|["']$/g, '');
+  const base = (stripped.split(/[\\/]/).pop() || '').trim();
+  return base.replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
+}
+
+function firstCommandToken(fullCmd: string): string {
+  const trimmed = fullCmd.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('"')) {
+    const end = trimmed.indexOf('"', 1);
+    return end > 1 ? trimmed.slice(1, end) : trimmed.slice(1);
+  }
+  return trimmed.split(/\s+/)[0] || '';
+}
+
 function matchesTargetExecutable(comm: string, fullCmd: string, target: MonitorTarget): boolean {
   if (!fullCmd || fullCmd.includes('mcp-server.mjs')) return false;
-  const binName = (comm.split('/').pop() || '').trim();
-  const argv0Name = (fullCmd.split(/\s+/)[0]?.split('/').pop() || '').trim();
+  const binName = extractExeBaseName(comm);
+  const argv0Name = extractExeBaseName(firstCommandToken(fullCmd));
+  const normalizedCmd = fullCmd.replace(/\\/g, '/').toLowerCase();
   if (target === 'dsh') {
     return (
       binName === 'dsh' ||
       binName === 'ask-dsh' ||
       argv0Name === 'dsh' ||
       argv0Name === 'ask-dsh' ||
-      fullCmd.includes('/cli/bin/dsh')
+      normalizedCmd.includes('/cli/bin/dsh') ||
+      normalizedCmd.includes('dsh-desktop-host/lib/cli.js') ||
+      normalizedCmd.includes('/scripts/ask-dsh.mjs')
     );
   }
   return (
@@ -323,11 +350,53 @@ function matchesTargetExecutable(comm: string, fullCmd: string, target: MonitorT
     binName === 'ask-codex' ||
     argv0Name === 'codex' ||
     argv0Name === 'ask-codex' ||
-    fullCmd.includes('/CodexCLI.app/Contents/MacOS/codex')
+    normalizedCmd.includes('/codexcli.app/contents/macos/codex') ||
+    normalizedCmd.includes('/@openai/codex/bin/codex.js') ||
+    normalizedCmd.includes('/scripts/ask-codex.mjs')
   );
 }
 
 function getProcessInfo(pid: number): Promise<{ comm: string; command: string; startedAtMs: number | null }> {
+  if (process.platform === 'win32') {
+    return new Promise((resolve) => {
+      const psScript = [
+        `$p = Get-CimInstance Win32_Process -Filter "ProcessId = ${Math.floor(pid)}" -ErrorAction SilentlyContinue`,
+        'if ($p) {',
+        '  $ms = if ($p.CreationDate) { [int64]([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() } else { $null }',
+        '  [PSCustomObject]@{ comm = [string]$p.Name; command = [string]$p.CommandLine; startedAtMs = $ms } | ConvertTo-Json -Compress',
+        '}',
+      ].join('; ');
+      try {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', psScript],
+          { timeout: 4000, windowsHide: true },
+          (err, stdout) => {
+            if (err || !stdout.trim()) {
+              resolve({ comm: '', command: '', startedAtMs: null });
+              return;
+            }
+            try {
+              const parsed = JSON.parse(stdout.trim()) as { comm?: string; command?: string; startedAtMs?: number | null };
+              const startedAtMs = typeof parsed.startedAtMs === 'number' && Number.isFinite(parsed.startedAtMs)
+                ? parsed.startedAtMs
+                : null;
+              resolve({
+                comm: typeof parsed.comm === 'string' ? parsed.comm.trim() : '',
+                command: typeof parsed.command === 'string' ? parsed.command.trim() : '',
+                startedAtMs,
+              });
+            } catch {
+              resolve({ comm: '', command: '', startedAtMs: null });
+            }
+          },
+        );
+      } catch {
+        resolve({ comm: '', command: '', startedAtMs: null });
+      }
+    });
+  }
+
   return new Promise((resolve) => {
     try {
       execFile('ps', ['-p', String(pid), '-o', 'lstart='], { timeout: 2000 }, (lErr, lOut) => {
@@ -355,11 +424,33 @@ function getProcessInfo(pid: number): Promise<{ comm: string; command: string; s
 }
 
 function killChildren(pid: number): Promise<void> {
+  if (process.platform === 'win32') return Promise.resolve();
   return new Promise((resolve) => {
     try {
       execFile('pkill', ['-TERM', '-P', String(pid)], { timeout: 2000 }, () => resolve());
     } catch {
       resolve();
+    }
+  });
+}
+
+function terminateWindowsTree(pid: number): Promise<{ ok: boolean; notFound?: boolean; error?: string }> {
+  return new Promise((resolve) => {
+    try {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 4000, windowsHide: true }, (err, _out, stderr) => {
+        if (!err) {
+          resolve({ ok: true });
+          return;
+        }
+        const msg = `${stderr || err.message || ''}`.trim();
+        if (!isPidAlive(pid) || /not found|没有找到进程/i.test(msg)) {
+          resolve({ ok: false, notFound: true });
+          return;
+        }
+        resolve({ ok: false, error: msg });
+      });
+    } catch (err: unknown) {
+      resolve({ ok: false, error: (err as Error)?.message || 'taskkill failed' });
     }
   });
 }
@@ -408,17 +499,31 @@ export async function abortRun(
     return { ok: false, message: '进程身份或启动时间校验未通过，已拒绝中止操作' };
   }
 
-  await killChildren(meta.pid);
-  try {
-    process.kill(meta.pid, 'SIGTERM');
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code !== 'ESRCH') {
-      return { ok: false, message: `中止失败: ${(err as Error)?.message || code}` };
+  if (process.platform === 'win32') {
+    const res = await terminateWindowsTree(meta.pid);
+    if (!res.ok) {
+      if (res.notFound) {
+        const latest = readJsonWithinDir<RunMeta>(runsDir, metaPath);
+        if (latest && latest.status !== 'running') {
+          return { ok: false, message: '该任务已先一步结束' };
+        }
+      } else {
+        return { ok: false, message: `中止失败: ${res.error || 'unknown error'}` };
+      }
     }
-    const latest = readJsonWithinDir<RunMeta>(runsDir, metaPath);
-    if (latest && latest.status !== 'running') {
-      return { ok: false, message: '该任务已先一步结束' };
+  } else {
+    await killChildren(meta.pid);
+    try {
+      process.kill(meta.pid, 'SIGTERM');
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ESRCH') {
+        return { ok: false, message: `中止失败: ${(err as Error)?.message || code}` };
+      }
+      const latest = readJsonWithinDir<RunMeta>(runsDir, metaPath);
+      if (latest && latest.status !== 'running') {
+        return { ok: false, message: '该任务已先一步结束' };
+      }
     }
   }
 
@@ -444,7 +549,7 @@ function persistAbortedMetaIfRunning(
       endedAt: Date.now(),
     };
     writeFileSync(metaPath, JSON.stringify(updated, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-    chmodSync(metaPath, 0o600);
+    if (process.platform !== 'win32') chmodSync(metaPath, 0o600);
   } catch {
     // Non-fatal if run metadata could not be updated
   }

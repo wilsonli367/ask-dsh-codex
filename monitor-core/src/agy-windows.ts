@@ -133,17 +133,23 @@ function readConversations(antigravityDir: string): Map<string, Conversation> {
   return conversations;
 }
 
+function pathKey(path: string): string {
+  return process.platform === 'win32' ? path.toLowerCase() : path;
+}
+
 function normalizeLogPath(path: string): string | undefined {
-  if (!isAbsolute(path)) return undefined;
+  if (!isAbsolute(path) && !/^[A-Za-z]:[\\/]/.test(path)) return undefined;
+  let resolved: string;
   try {
-    return realpathSync(path);
+    resolved = realpathSync(path);
   } catch {
     try {
-      return join(realpathSync(dirname(path)), basename(path));
+      resolved = join(realpathSync(dirname(path)), basename(path));
     } catch {
-      return resolve(path);
+      resolved = resolve(path);
     }
   }
+  return pathKey(resolved);
 }
 
 function userTitle(content: string): string {
@@ -186,17 +192,24 @@ function collectLogPaths(type: string, content: string, paths: Set<string>): voi
 
   const rawOutput = head ? scanContent.slice(head.index + head[0].length) : scanContent;
   const headerRegion = rawOutput.split(/\r?\n/).slice(0, 8).join('\n');
-  const pathPattern = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*(\/[^\r\n"\x60<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
+  const pathPattern = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"\x60<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
   for (const match of headerRegion.matchAll(pathPattern)) {
     const logPath = normalizeLogPath(match[1]);
     if (logPath) paths.add(logPath);
   }
 }
 
+function matchCliTarget(word: string): MonitorTarget | undefined {
+  const base = (word.split(/[\\/]/).pop() || '').replace(/\.(?:cmd|exe|bat|mjs)$/i, '').toLowerCase();
+  if (base === 'ask-codex') return 'codex';
+  if (base === 'ask-dsh') return 'dsh';
+  return undefined;
+}
+
 function collectCommands(line: string, timestamp: number, commands: CommandCall[]): void {
   if (!line.includes('ask-codex') && !line.includes('ask-dsh')) return;
   // Tokenize plain shell words without expanding anything or evaluating the command.
-  const token = /[ \t\r]+|[;\n|&]+|[<>]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\;|&<>])+/gy;
+  const token = /[ \t\r]+|[;\n|&]+|[<>]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s'"\\;|&<>$`\n]|[^\s'"\\;|&<>]|\\)+/gy;
   let words: string[] = [];
   let redirected = false;
   const record = () => {
@@ -204,9 +217,17 @@ function collectCommands(line: string, timestamp: number, commands: CommandCall[
     let index = 0;
     if (words[index] === 'env') index++;
     while (/^[A-Za-z_]\w*=/.test(words[index] ?? '')) index++;
-    const executable = basename(words[index] ?? '');
-    if (executable === 'ask-codex' || executable === 'ask-dsh') {
-      commands.push({ target: executable === 'ask-codex' ? 'codex' : 'dsh', timestamp, args: words.slice(index + 1) });
+    const direct = matchCliTarget(words[index] ?? '');
+    if (direct) {
+      commands.push({ target: direct, timestamp, args: words.slice(index + 1) });
+      return;
+    }
+    const launcher = (words[index] ?? '').split(/[\\/]/).pop()?.replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
+    if (launcher === 'node' && index + 1 < words.length) {
+      const viaNode = matchCliTarget(words[index + 1] ?? '');
+      if (viaNode) {
+        commands.push({ target: viaNode, timestamp, args: words.slice(index + 2) });
+      }
     }
   };
   let consumed = 0;
@@ -225,7 +246,7 @@ function collectCommands(line: string, timestamp: number, commands: CommandCall[
         record();
         return;
       }
-      const value = word.replace(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/g, (_, single, double, escaped) => {
+      const value = word.replace(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s'"\\;|&<>$`\n])/g, (_, single, double, escaped) => {
         if (single !== undefined) return single;
         if (double === undefined) return escaped === '\n' ? '' : escaped;
         return double.replace(/\\([\\$"\x60]|\n)/g, (_escape: string, char: string) => char === '\n' ? '' : char);
@@ -451,7 +472,7 @@ function parseCommandShape(args: string[]): { mode: string; workdir?: string; pr
     promptArg = args[1];
   }
   const prompt = promptArg?.trim();
-  if (!prompt || /^-{1,2}\S+$/.test(prompt) || /^(?:\/|~\/|\.{1,2}(?:\/|$))[^\r\n]*$/.test(prompt)) {
+  if (!prompt || /^-{1,2}\S+$/.test(prompt) || /^(?:\/|~[\\/]|[A-Za-z]:[\\/]|\.{1,2}(?:[\\/]|$))[^\r\n]*$/.test(prompt)) {
     return { mode, workdir: workdirArg };
   }
   return { mode, workdir: workdirArg, prompt };
@@ -469,7 +490,7 @@ export function recoverPromptFromTranscript(
   if (!conversationId || conversationId === '.' || conversationId === '..' || basename(conversationId) !== conversationId) return undefined;
   const transcript = readTranscript(transcriptPath(resolve(antigravityDir, 'brain'), conversationId));
   const normalizedTargetMode = mode.trim().toLowerCase() || 'work';
-  const normalizedWorkdir = workdir ? normalizeLogPath(workdir) ?? resolve(workdir) : undefined;
+  const normalizedWorkdir = workdir ? normalizeLogPath(workdir) ?? pathKey(resolve(workdir)) : undefined;
   let nearestPrompt: string | undefined;
   let nearestDistance = PROMPT_TIME_MARGIN_MS;
   for (const command of transcript?.commands ?? []) {
@@ -479,8 +500,8 @@ export function recoverPromptFromTranscript(
     const shape = parseCommandShape(command.args);
     if (!shape || !shape.prompt) continue;
     if (shape.mode === 'check' || shape.mode !== normalizedTargetMode) continue;
-    if (normalizedWorkdir && shape.workdir && isAbsolute(shape.workdir)) {
-      const cmdDir = normalizeLogPath(shape.workdir) ?? resolve(shape.workdir);
+    if (normalizedWorkdir && shape.workdir && (isAbsolute(shape.workdir) || /^[A-Za-z]:[\\/]/.test(shape.workdir))) {
+      const cmdDir = normalizeLogPath(shape.workdir) ?? pathKey(resolve(shape.workdir));
       if (cmdDir !== normalizedWorkdir) continue;
     }
     nearestPrompt = shape.prompt;

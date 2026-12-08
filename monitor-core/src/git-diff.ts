@@ -24,6 +24,8 @@ function runGit(workdir: string, args: string[], timeoutMs = 4000): Promise<stri
         '-c',
         'core.fsmonitor=false',
         '-c',
+        'core.quotePath=false',
+        '-c',
         'diff.external=',
         ...args,
       ],
@@ -63,7 +65,11 @@ function previewUntracked(workdir: string, relPath: string): { patch: string; tr
     if (!lst.isFile()) return { patch: '(目录或非普通文件)', truncated: false };
     const rootReal = realpathSync(workdir);
     const fileReal = realpathSync(full);
-    if (!fileReal.startsWith(rootReal + sep)) return { patch: '(越界路径已跳过)', truncated: false };
+    const rootPrefix = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+    const inside = process.platform === 'win32'
+      ? fileReal.toLowerCase().startsWith(rootPrefix.toLowerCase())
+      : fileReal.startsWith(rootPrefix);
+    if (!inside) return { patch: '(越界路径已跳过)', truncated: false };
     if (lst.size > MAX_UNTRACKED_BYTES) {
       const buf = readFileSync(fileReal).subarray(0, MAX_UNTRACKED_BYTES);
       return {

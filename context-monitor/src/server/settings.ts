@@ -11,10 +11,11 @@ export function canonicalPath(targetPath: string): string {
   for (;;) {
     try {
       const real = realpathSync(cursor);
-      return trailing.length ? join(real, ...trailing.reverse()) : real;
+      const result = trailing.length ? join(real, ...trailing.reverse()) : real;
+      return process.platform === "win32" ? result.toLowerCase() : result;
     } catch {
       const parent = dirname(cursor);
-      if (parent === cursor) return abs;
+      if (parent === cursor) return process.platform === "win32" ? abs.toLowerCase() : abs;
       trailing.push(cursor.slice(parent.length).replace(/^[\\/]+/, ""));
       cursor = parent;
     }

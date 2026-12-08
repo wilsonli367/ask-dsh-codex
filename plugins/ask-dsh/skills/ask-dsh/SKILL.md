@@ -33,8 +33,8 @@ description: >-
 
 ## 执行注意事项
 
-1. 优先直接运行 `ask-dsh ...`；新安装尚未链接到 `PATH` 时，可直接执行插件内的 [scripts/ask-dsh](./scripts/ask-dsh)（本机已链接于 `~/.gemini/antigravity/bin/ask-dsh`）。
-2. `ask-dsh` 会调用本机 DeepSeek Harness 内置的 `dsh` 并访问外部网络；如果在终端沙箱中遇到网络或本机凭证受限，需要按终端沙箱规则在沙箱外重新运行该命令。
+1. 优先直接运行 `ask-dsh ...`；新安装尚未链接到 `PATH` 时，可直接执行 `node ~/.gemini/config/plugins/ask-dsh/skills/ask-dsh/scripts/ask-dsh.mjs ...`（macOS 也可直接执行 `scripts/ask-dsh`，Windows 可执行 `scripts/ask-dsh.cmd`）。
+2. `ask-dsh` 会调用本机 DeepSeek Harness 内置或 `PATH` 中的 `dsh`（支持通过 `DSH_BIN` 指定路径）并访问外部网络；如果在终端沙箱中遇到网络或本机凭证受限，需要按终端沙箱规则在沙箱外重新运行该命令。
 3. 执行 `--review` 前确保目标目录是已至少提交过一次的 git 仓库。
 4. 如需追问或返工，从上次输出中提取 `会话ID:` 后的值，改用 `ask-dsh --resume <会话ID> <目录> "追加"`；追问 `--review` 或 `--research` 产生的会话时仍保持只读，不会自动升权写入。
 5. 本技能不含出图功能；生图需求请仅使用反重力自带的生图能力（如 `image-generator`），不要派给 `ask-dsh` 或 `ask-codex`。

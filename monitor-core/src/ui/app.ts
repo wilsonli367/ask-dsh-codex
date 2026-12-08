@@ -190,8 +190,13 @@ function clearWarnNotice(): void {
 
 function projName(workdir: string): string {
   if (!workdir) return '-';
-  const parts = workdir.split('/').filter(Boolean);
+  const parts = workdir.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || workdir;
+}
+
+function syncTheme(theme: Parameters<typeof applyDocumentTheme>[0]): void {
+  applyDocumentTheme(theme);
+  document.documentElement.style.colorScheme = theme === 'light' ? 'light' : 'dark';
 }
 
 function setBodyHtml(html: string): void {
@@ -711,7 +716,7 @@ app.ontoolresult = (result) => {
   applyPayload(result.structuredContent as Payload | undefined, true);
 };
 app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.theme) syncTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
@@ -1383,12 +1388,17 @@ contentBody.addEventListener('click', async (ev) => {
   if (openFileBtn && detail?.summary.workdir) {
     ev.stopPropagation();
     const rel = openFileBtn.dataset.openFile || '';
-    const full = rel.startsWith('/') ? rel : `${detail.summary.workdir}/${rel}`;
+    const isAbs = rel.startsWith('/') || /^[A-Za-z]:[\\/]/.test(rel);
+    const rawFull = isAbs ? rel : `${detail.summary.workdir}/${rel}`;
+    const normalized = rawFull.replace(/\\/g, '/').replace(/\/+/g, '/');
+    const fileUri = normalized.startsWith('/')
+      ? `file://${encodeURI(normalized)}`
+      : `file:///${encodeURI(normalized)}`;
     try {
       const res = await app.request(
         {
           method: 'com.google.antigravity/toggle-aux-pane',
-          params: { tabType: 'fileView', uri: `file://${encodeURI(full)}` },
+          params: { tabType: 'fileView', uri: fileUri },
         },
         z.object({ isError: z.boolean().optional() }).passthrough(),
       );
@@ -1413,7 +1423,7 @@ async function init(): Promise<void> {
   try {
     await app.connect();
     const ctx = app.getHostContext();
-    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.theme) syncTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     const caps = app.getHostCapabilities();
     isGlobalSurface = !caps?.message;

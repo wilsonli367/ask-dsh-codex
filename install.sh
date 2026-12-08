@@ -24,8 +24,10 @@ cp -R "$ROOT/skills/gpt-prompt-architect" "$SKILLS_DIR/gpt-prompt-architect"
 
 chmod +x \
   "$PLUGINS_DIR/ask-dsh/skills/ask-dsh/scripts/ask-dsh" \
+  "$PLUGINS_DIR/ask-dsh/skills/ask-dsh/scripts/ask-dsh.mjs" \
   "$PLUGINS_DIR/ask-dsh/dist/mcp-server.mjs" \
   "$PLUGINS_DIR/ask-codex/skills/ask-codex/scripts/ask-codex" \
+  "$PLUGINS_DIR/ask-codex/skills/ask-codex/scripts/ask-codex.mjs" \
   "$PLUGINS_DIR/ask-codex/dist/mcp-server.mjs" \
   "$PLUGINS_DIR/agy-context-monitor/dist/mcp-server.mjs"
 
