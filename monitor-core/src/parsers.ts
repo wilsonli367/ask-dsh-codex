@@ -412,12 +412,245 @@ function upsertItem(
   }
 }
 
+/** Parse CodeBuddy CLI (`--output-format stream-json`) newline-delimited JSON events. */
+export function parseWorkbuddyEvents(jsonlText: string, meta: RunMeta): ParsedEvents {
+  let sessionId = meta.sessionId || '';
+  let workdir = meta.workdir || '';
+  let finalText = '';
+  let currentStepLabel = meta.status === 'running' ? '启动中' : '';
+  let derivedStatus: RunStatus | undefined;
+  const usage = emptyUsage();
+  const items: TimelineItem[] = [];
+  const byCallId = new Map<string, TimelineItem>();
+
+  const applyCostTotal = (total: unknown): void => {
+    const cost = fieldsOf(total);
+    const u = fieldsOf(cost.usage);
+    if (Object.keys(u).length === 0 && Object.keys(cost).length === 0) return;
+    usage.inputTokens = num(u.inputTokens);
+    usage.outputTokens = num(u.outputTokens);
+    usage.cacheReadTokens = num(u.cacheReadTokens);
+    usage.cacheWriteTokens = num(u.cacheWriteTokens);
+    usage.totalTokens =
+      usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens;
+    const modelCalls = num(cost.modelCalls);
+    usage.steps = modelCalls > 0 ? Math.max(usage.steps, Math.floor(modelCalls)) : Math.max(usage.steps, 1);
+    if (cost.hasCredits === false) {
+      usage.credits = undefined;
+    } else if (typeof cost.credits === 'number' && Number.isFinite(cost.credits)) {
+      usage.credits = cost.credits;
+    }
+  };
+
+  const applyRawUsage = (rawUsage: unknown): void => {
+    const u = fieldsOf(rawUsage);
+    if (Object.keys(u).length === 0) return;
+    const rawInput = num(u.input_tokens);
+    const cacheRead = num(u.cache_read_input_tokens);
+    const cacheWrite = num(u.cache_creation_input_tokens);
+    const output = num(u.output_tokens);
+    usage.inputTokens = rawInput >= cacheRead ? rawInput - cacheRead : rawInput;
+    usage.outputTokens = output;
+    usage.cacheReadTokens = cacheRead;
+    usage.cacheWriteTokens = cacheWrite;
+    usage.totalTokens =
+      usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens;
+    usage.steps = Math.max(usage.steps, 1);
+  };
+
+  for (const rawLine of jsonlText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) continue;
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    if (typeof ev.session_id === 'string' && ev.session_id) sessionId = ev.session_id;
+    if (typeof ev.cwd === 'string' && ev.cwd && !workdir) workdir = ev.cwd;
+
+    const type = ev.type;
+    if (type === 'assistant') {
+      const content = Array.isArray(ev.message && fieldsOf(ev.message).content)
+        ? fieldsOf(ev.message).content as unknown[]
+        : [];
+      for (const rawBlock of content) {
+        const block = fieldsOf(rawBlock);
+        if (block.type === 'thinking') {
+          const text = String(block.thinking ?? '').trim();
+          if (text) {
+            currentStepLabel = '思考中';
+            items.push({
+              id: `think-${items.length}`,
+              kind: 'thinking',
+              title: '思考过程',
+              detail: clip(block.thinking, MAX_DETAIL_CHARS),
+              status: 'completed',
+            });
+          }
+        } else if (block.type === 'tool_use') {
+          const callId = String(block.id || `call-${items.length}`);
+          const tool = String(block.name || 'tool').toLowerCase();
+          const input = fieldsOf(block.input);
+          const fmt = formatToolTitle(formatWorkbuddyTool(tool), input);
+          const itemTitle = workbuddyToolTitle(tool, input, fmt);
+          currentStepLabel = itemTitle;
+          const item: TimelineItem = {
+            id: callId,
+            kind: classifyWorkbuddyTool(tool),
+            title: itemTitle,
+            detail: fmt.detail,
+            status: 'running',
+            filePath: fmt.filePath,
+          };
+          byCallId.set(callId, item);
+          items.push(item);
+        } else if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+          finalText = block.text.trim();
+        }
+      }
+    } else if (type === 'user') {
+      const content = Array.isArray(ev.message && fieldsOf(ev.message).content)
+        ? fieldsOf(ev.message).content as unknown[]
+        : [];
+      for (const rawBlock of content) {
+        const block = fieldsOf(rawBlock);
+        if (block.type !== 'tool_result') continue;
+        const callId = String(block.tool_use_id ?? '');
+        const existing = byCallId.get(callId);
+        const output = clip(toolResultText(block.content), MAX_OUTPUT_CHARS);
+        const status = block.is_error === true ? 'failed' : 'completed';
+        if (existing) {
+          existing.status = status;
+          existing.output = output;
+        } else {
+          items.push({
+            id: `res-${items.length}`,
+            kind: 'command',
+            title: '工具输出',
+            output,
+            status,
+          });
+        }
+      }
+    } else if (type === 'system' && ev.subtype === 'usage_update') {
+      const metaObj = fieldsOf(ev._meta);
+      const sessionTotal = fieldsOf(metaObj['codebuddy.ai/sessionCost']).total;
+      if (Object.keys(fieldsOf(sessionTotal)).length > 0) {
+        applyCostTotal(sessionTotal);
+      } else {
+        const turnTotal = fieldsOf(fieldsOf(metaObj['codebuddy.ai/turnUsage']).total);
+        applyRawUsage(turnTotal.usage);
+        if (turnTotal.creditStatus === 'known' && typeof turnTotal.credits === 'number' && Number.isFinite(turnTotal.credits)) {
+          usage.credits = turnTotal.credits;
+        }
+      }
+    } else if (type === 'result') {
+      if (typeof ev.result === 'string' && ev.result.trim()) finalText = ev.result.trim();
+      if (ev.is_error === true || ev.subtype === 'error_during_execution') {
+        derivedStatus = 'failed';
+        const errors = Array.isArray(ev.errors) ? ev.errors : [];
+        for (const error of errors) {
+          items.push({
+            id: `err-${items.length}`,
+            kind: 'error',
+            title: '执行失败',
+            detail: clip(error, MAX_DETAIL_CHARS),
+            status: 'failed',
+          });
+        }
+      } else if (ev.subtype === 'success') {
+        derivedStatus = 'completed';
+      }
+
+      const metaCost = fieldsOf(fieldsOf(ev._meta)['codebuddy.ai/sessionCost']).total;
+      if (Object.keys(fieldsOf(metaCost)).length > 0) {
+        applyCostTotal(metaCost);
+      } else {
+        applyRawUsage(ev.usage);
+      }
+    }
+  }
+
+  return {
+    sessionId,
+    workdir,
+    timeline: items.slice(-MAX_TIMELINE_ITEMS),
+    finalText,
+    usage: finalizeUsage(usage),
+    stepCount: Math.max(items.length, usage.steps),
+    currentStepLabel: derivedStatus ? '已完成' : currentStepLabel,
+    derivedStatus,
+  };
+}
+
+function fieldsOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function num(value: unknown): number {
+  const n = Number(value ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function toolResultText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        const p = fieldsOf(part);
+        return p.type === 'text' && typeof p.text === 'string' ? p.text : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function classifyWorkbuddyTool(tool: string): 'command' | 'web' | 'file_op' {
+  if (tool === 'bash' || tool === 'powershell') return 'command';
+  if (tool === 'websearch' || tool === 'webfetch') return 'web';
+  return 'file_op';
+}
+
+function formatWorkbuddyTool(tool: string): string {
+  if (tool === 'bash') return 'bash';
+  if (tool === 'powershell') return 'powershell';
+  if (tool === 'websearch') return 'web_search';
+  if (tool === 'webfetch') return 'web_fetch';
+  return tool;
+}
+
+function workbuddyToolTitle(
+  tool: string,
+  input: Record<string, unknown>,
+  fmt: { title: string },
+): string {
+  const command = typeof input.command === 'string' && input.command.trim()
+    ? input.command.trim()
+    : '';
+  const description = typeof input.description === 'string' && input.description.trim()
+    ? input.description.trim()
+    : '';
+  const target = ['file_path', 'path', 'query', 'url']
+    .map((key) => (typeof input[key] === 'string' ? input[key] as string : ''))
+    .find((value) => value.trim());
+  if (description) return clip(description, 80);
+  if (command) return `${tool}: ${clip(command, 80)}`;
+  if (target) return `${tool}: ${clip(target, 80)}`;
+  return fmt.title;
+}
+
 export function parseEventsByTarget(
   target: MonitorTarget,
   jsonlText: string,
   meta: RunMeta,
 ): ParsedEvents {
-  return target === 'dsh'
-    ? parseDshEvents(jsonlText, meta)
-    : parseCodexEvents(jsonlText, meta);
+  if (target === 'dsh') return parseDshEvents(jsonlText, meta);
+  if (target === 'workbuddy') return parseWorkbuddyEvents(jsonlText, meta);
+  return parseCodexEvents(jsonlText, meta);
 }

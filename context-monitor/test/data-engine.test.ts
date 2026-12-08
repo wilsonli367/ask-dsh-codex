@@ -37,8 +37,9 @@ function fixture(t: TestContext) {
   const dataDir = join(root, "plugin-data");
   const codexDir = join(root, "ask-codex");
   const dshDir = join(root, "ask-dsh");
+  const workbuddyDir = join(root, "ask-workbuddy");
   mkdirSync(antigravityDir);
-  const paths = { antigravityDir, dataDir, codexDir, dshDir };
+  const paths = { antigravityDir, dataDir, codexDir, dshDir, workbuddyDir };
   return {
     ...paths,
     dbPath: join(antigravityDir, "conversation_summaries.db"),
@@ -734,7 +735,7 @@ test("external usage separates Codex cache tokens and charges the sale rate whil
   assert.deepEqual(tokens, {
     runCount: 1, inputTokens: 750_000, cacheReadTokens: 250_300, cacheWriteTokens: 100_000,
     outputTokens: 50_000, totalTokens: 1_050_100, models: ["GPT-6.2-ASTRA-SALE-v2"],
-    unpricedLegacyRuns: 0, unpricedLegacyTokens: 0,
+    unpricedLegacyRuns: 0, unpricedLegacyTokens: 0, totalCredits: 0,
   });
   assert.ok(Math.abs(estimatedCostUsd - 0.14560192) < 1e-12);
   assert.ok(Math.abs(cacheSavingsUsd - 0.03043648) < 1e-12);
@@ -742,7 +743,7 @@ test("external usage separates Codex cache tokens and charges the sale rate whil
   assert.deepEqual(dsh, {
     runCount: 2, inputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 3, outputTokens: 7,
     totalTokens: 34, estimatedCostUsd: 0, cacheSavingsUsd: 0, models: ["WorkBuddy"],
-    unpricedLegacyRuns: 0, unpricedLegacyTokens: 0,
+    unpricedLegacyRuns: 0, unpricedLegacyTokens: 0, totalCredits: 0,
   });
   assert.deepEqual([readFileSync(metaPath), readFileSync(eventPath)], originalFiles);
   assert.deepEqual(readdirSync(join(codexDir, "runs")).sort(), ["priced.events.jsonl", "priced.meta.json"]);
@@ -837,10 +838,10 @@ test("legacy root *.log files are parsed and deduplicated against runs/*.meta.js
 });
 
 test("MCP server protects default real tool dirs even when overridden and returns fresh quota on detail/overview switches", async (t) => {
-  const { antigravityDir, dataDir, codexDir, dshDir } = fixture(t);
+  const { antigravityDir, dataDir, codexDir, dshDir, workbuddyDir } = fixture(t);
   assert.throws(
     () => createContextMonitorServer({
-      antigravityDir, codexDir, dshDir,
+      antigravityDir, codexDir, dshDir, workbuddyDir,
       dataDir: join(homedir(), ".ask-codex"),
       loadHtml: () => "<html/>",
     }),
@@ -848,7 +849,7 @@ test("MCP server protects default real tool dirs even when overridden and return
   );
   assert.throws(
     () => createContextMonitorServer({
-      antigravityDir, codexDir, dshDir,
+      antigravityDir, codexDir, dshDir, workbuddyDir,
       dataDir: join(homedir(), ".ask-dsh"),
       loadHtml: () => "<html/>",
     }),
@@ -857,7 +858,7 @@ test("MCP server protects default real tool dirs even when overridden and return
 
   const now = new Date();
   writeTranscript(antigravityDir, "sync-test", [turn(1, 50_000, 0, { created_at: now.toISOString() })], now);
-  const server = createContextMonitorServer({ antigravityDir, dataDir, codexDir, dshDir, loadHtml: () => "<html/>" });
+  const server = createContextMonitorServer({ antigravityDir, dataDir, codexDir, dshDir, workbuddyDir, loadHtml: () => "<html/>" });
   const client = new Client({ name: "snap-client", version: "1.0.0" });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   t.after(async () => { await client.close(); await server.close(); });
@@ -1279,12 +1280,12 @@ test("payload guard clears external prompts before keeping only the newest runs"
 });
 
 test("MCP exposes the locked tool schemas, visibility, resource, and structured responses", async (t) => {
-  const { antigravityDir, dataDir, codexDir, dshDir } = fixture(t);
+  const { antigravityDir, dataDir, codexDir, dshDir, workbuddyDir } = fixture(t);
   const html = "<!doctype html><title>Context Monitor</title>";
   writeTranscript(antigravityDir, "mcp", [{ type: "USER_INPUT", content: "MCP session" }, turn(1, 25_000, 10_000)]);
   let requests = 0;
   const server = createContextMonitorServer({
-    antigravityDir, dataDir, codexDir, dshDir, loadHtml: () => html,
+    antigravityDir, dataDir, codexDir, dshDir, workbuddyDir, loadHtml: () => html,
     fetchImpl: async () => { requests++; throw new Error("Unexpected network call"); },
   });
   const client = new Client({ name: "test-client", version: "1.0.0" });
@@ -1372,7 +1373,7 @@ test("MCP exposes the locked tool schemas, visibility, resource, and structured 
 });
 
 test("MyArtHub MCP sync fetches once, selects actual base tiers, merges rules, and preserves disk settings on failure", async (t) => {
-  const { antigravityDir, dataDir, codexDir, dshDir } = fixture(t);
+  const { antigravityDir, dataDir, codexDir, dshDir, workbuddyDir } = fixture(t);
   const defaultRule = { ...DEFAULT_SETTINGS.codexPricing[4], inputPer1M: 1.5 };
   const customRule = { ...defaultRule, prefix: "my-custom-route", label: "My Custom Route" };
   const initial = saveSettings(dataDir, {
@@ -1405,7 +1406,7 @@ test("MyArtHub MCP sync fetches once, selects actual base tiers, merges rules, a
   const requests: { input: Parameters<typeof fetch>[0]; init?: RequestInit }[] = [];
   let respond = () => Response.json({ models });
   const server = createContextMonitorServer({
-    antigravityDir, dataDir, codexDir, dshDir, loadHtml: () => "<html/>",
+    antigravityDir, dataDir, codexDir, dshDir, workbuddyDir, loadHtml: () => "<html/>",
     fetchImpl: async (input, init) => {
       requests.push({ input, init });
       return respond();
@@ -1464,18 +1465,20 @@ test("MyArtHub MCP sync fetches once, selects actual base tiers, merges rules, a
 });
 
 test("MCP server rejects settings dataDir inside antigravityDir to enforce read-only source directory", (t) => {
-  const { antigravityDir, codexDir, dshDir } = fixture(t);
+  const { antigravityDir, codexDir, dshDir, workbuddyDir } = fixture(t);
   assert.throws(
     () => createContextMonitorServer({
-      antigravityDir, codexDir, dshDir,
+      antigravityDir, codexDir, dshDir, workbuddyDir,
       dataDir: join(antigravityDir, "plugin_data", "agy-context-monitor"),
       loadHtml: () => "<html/>",
     }),
     /outside Antigravity data directory/,
   );
-  for (const dir of [codexDir, dshDir]) {
+  for (const dir of [codexDir, dshDir, workbuddyDir]) {
     assert.throws(
-      () => createContextMonitorServer({ antigravityDir, codexDir, dshDir, dataDir: join(dir, "plugin"), loadHtml: () => "" }),
+      () => createContextMonitorServer({
+        antigravityDir, codexDir, dshDir, workbuddyDir, dataDir: join(dir, "plugin"), loadHtml: () => "",
+      }),
       /outside ask-codex and ask-dsh data directories/,
     );
     assert.equal(existsSync(dir), false);
@@ -1483,10 +1486,15 @@ test("MCP server rejects settings dataDir inside antigravityDir to enforce read-
 });
 
 test("the stdio entry point uses CLI directories and the HTML environment override", async (t) => {
-  const { antigravityDir, dataDir, codexDir, dshDir } = fixture(t);
+  const { antigravityDir, dataDir, codexDir, dshDir, workbuddyDir } = fixture(t);
   writeTranscript(antigravityDir, "stdio", [turn(1, 30_000, 0)]);
   writeRun(codexDir, "codex", { model: "cli-codex" }, [codexUsage(1)]);
   writeRun(dshDir, "dsh", { model: "cli-dsh" }, [dshUsage({ inputTokens: 2 })]);
+  writeRun(workbuddyDir, "workbuddy", { model: "cli-workbuddy" }, [
+    { type: "usage_update", _meta: { "codebuddy.ai/sessionCost": {
+      total: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 1, credits: 0.5 },
+    } } },
+  ]);
   const htmlPath = join(dirname(antigravityDir), "monitor.html");
   writeFileSync(htmlPath, "<title>stdio fixture</title>");
   const entry = fileURLToPath(new URL("../src/server/mcp-server.ts", import.meta.url));
@@ -1496,13 +1504,14 @@ test("the stdio entry point uses CLI directories and the HTML environment overri
     command: process.execPath,
     args: [
       "--experimental-strip-types", entry, "--antigravity-dir", antigravityDir, "--data-dir", dataDir,
-      "--codex-dir", codexDir, "--dsh-dir", dshDir,
+      "--codex-dir", codexDir, "--dsh-dir", dshDir, "--workbuddy-dir", workbuddyDir,
     ],
     env: {
       AGY_DATA_DIR: join(dirname(antigravityDir), "unused-source"),
       AGY_CONTEXT_MONITOR_DATA_DIR: join(dirname(dataDir), "unused-output"),
       AGY_ASK_CODEX_DIR: join(dirname(codexDir), "unused-codex"),
       AGY_ASK_DSH_DIR: join(dirname(dshDir), "unused-dsh"),
+      AGY_ASK_WORKBUDDY_DIR: join(dirname(workbuddyDir), "unused-workbuddy"),
       AGY_CONTEXT_MONITOR_HTML: htmlPath,
     },
     stderr: "pipe",
@@ -1513,6 +1522,8 @@ test("the stdio entry point uses CLI directories and the HTML environment overri
   assert.equal(global.sessionCount, 1);
   assert.deepEqual(global.externalCosts.codex.models, ["cli-codex"]);
   assert.deepEqual(global.externalCosts.dsh.models, ["cli-dsh"]);
+  assert.deepEqual(global.externalCosts.workbuddy.models, ["cli-workbuddy"]);
+  assert.equal(global.externalCosts.workbuddy.totalCredits, 0.5);
   const resource = await client.readResource({ uri: "ui://agy-context-monitor/monitor.html" });
   const [content] = resource.contents;
   assert.ok(content && "text" in content);
@@ -1521,6 +1532,170 @@ test("the stdio entry point uses CLI directories and the HTML environment overri
   assert.deepEqual(reset.structuredContent, { ok: true, settings: DEFAULT_SETTINGS });
   assert.deepEqual(readdirSync(dataDir), ["settings.json"]);
   assert.equal(existsSync(join(dirname(dataDir), "unused-output")), false);
+});
+
+function wbSnapshot(total: {
+  inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; credits: number;
+}) {
+  const { credits, ...usage } = total;
+  return { _meta: { "codebuddy.ai/sessionCost": { total: { credits, hasCredits: true, usage, modelCalls: 1 } } } };
+}
+
+function wbUsage(inputTokens: number, outputTokens: number, cacheReadTokens: number, cacheWriteTokens: number) {
+  return { input_tokens: inputTokens, output_tokens: outputTokens,
+    cache_read_input_tokens: cacheReadTokens, cache_creation_input_tokens: cacheWriteTokens };
+}
+
+test("workbuddy runs parse cumulative sessionCost snapshots without double counting and sum credits in USD-zero stats", (t) => {
+  const { antigravityDir, workbuddyDir, engine } = fixture(t);
+  writeTranscript(antigravityDir, "wb-context", [turn(1, 1, 0)]);
+  // system usage_update snapshots are cumulative: the last one wins, never summed.
+  writeRun(workbuddyDir, "snapshot", { model: "hy4flash-free", startedAt: timestamp(0), agyConversationId: "wb-context" }, [
+    "{broken",
+    { type: "system", subtype: "usage_update", ...wbSnapshot({ inputTokens: 10, outputTokens: 1, cacheReadTokens: 2, cacheWriteTokens: 3, credits: 0.1 }) },
+    { type: "system", subtype: "usage_update", ...wbSnapshot({ inputTokens: 100, outputTokens: 10, cacheReadTokens: 20, cacheWriteTokens: 30, credits: 0.4 }) },
+  ]);
+  // result is authoritative even if later usage_update snapshots appear after it.
+  writeRun(workbuddyDir, "result-final", { model: "hy4flash-free", startedAt: timestamp(-1_000) }, [
+    { type: "system", subtype: "usage_update", ...wbSnapshot({ inputTokens: 1_000, outputTokens: 1_000, cacheReadTokens: 1_000, cacheWriteTokens: 1_000, credits: 9 }) },
+    { type: "result", ...wbSnapshot({ inputTokens: 500, outputTokens: 50, cacheReadTokens: 100, cacheWriteTokens: 25, credits: 1.23456 }) },
+    { type: "system", subtype: "usage_update", ...wbSnapshot({ inputTokens: 9_999, outputTokens: 9_999, cacheReadTokens: 9_999, cacheWriteTokens: 9_999, credits: 99 }) },
+  ]);
+  // No sessionCost -> fall back to result.usage, no credits.
+  writeRun(workbuddyDir, "fallback", { model: "hy4flash-free", startedAt: timestamp(-2_000) }, [
+    { type: "result", usage: wbUsage(7, 3, 2, 1) },
+  ]);
+  const ext = engine.getGlobalOverview("7d", { now: EPOCH }).externalCosts;
+  assert.deepEqual(ext.workbuddy, {
+    runCount: 3, inputTokens: 605, cacheReadTokens: 122, cacheWriteTokens: 56, outputTokens: 63,
+    totalTokens: 846, estimatedCostUsd: 0, cacheSavingsUsd: 0, models: ["hy4flash-free"],
+    unpricedLegacyRuns: 0, unpricedLegacyTokens: 0, totalCredits: 1.6346,
+  });
+  assert.equal(ext.totalEstimatedCostUsd, 0);
+  assert.equal(ext.codex.totalCredits, 0);
+  assert.equal(ext.dsh.totalCredits, 0);
+  // Root *.log files are ignored for WorkBuddy.
+  writeFileSync(join(workbuddyDir, "legacy.log"), JSON.stringify(
+    { type: "usage_update", ...wbSnapshot({ inputTokens: 10_000, outputTokens: 10_000, cacheReadTokens: 0, cacheWriteTokens: 0, credits: 100 }) },
+  ) + "\n");
+  assert.equal(engine.getGlobalOverview("7d", { now: EPOCH }).externalCosts.workbuddy.runCount, 3);
+  const sessionRuns = detail(engine, "wb-context").externalCosts.runs;
+  assert.deepEqual(sessionRuns?.map(({ runId, tool, credits, totalTokens, estimatedCostUsd }) =>
+    [runId, tool, credits, totalTokens, estimatedCostUsd]), [
+    ["snapshot", "workbuddy", 0.4, 160, 0],
+  ]);
+});
+
+test("workbuddy runs attribute precisely by env, transcript and subagent aggregation", (t) => {
+  const { antigravityDir, dbPath, workbuddyDir, engine } = fixture(t);
+  for (const id of ["root", "child"]) writeTranscript(antigravityDir, id, [turn(1, 1, 0)]);
+  const childLog = join(workbuddyDir, "child.log");
+  writeTranscript(antigravityDir, "grandchild", [{ type: "SYSTEM_MESSAGE", content: `过程日志: ${childLog}` }]);
+  const db = createDatabase(dbPath);
+  insertMetadata(db, [
+    { id: "root" }, { id: "child", parent: "root", depth: 1 }, { id: "grandchild", parent: "child", depth: 2 },
+    { id: "other", parent: "root", depth: 1 },
+  ]);
+  db.close();
+  writeRun(workbuddyDir, "env-root", { agyConversationId: "root", agyRootConversationId: "root",
+    model: "hy4flash-free", startedAt: timestamp(0) }, [
+    { type: "result", ...wbSnapshot({ inputTokens: 100, outputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 1, credits: 0.25 }) },
+  ]);
+  writeRun(workbuddyDir, "env-child", { agyConversationId: "child", agyRootConversationId: "root",
+    model: "hy4flash-free", startedAt: timestamp(1_000) }, [
+    { type: "result", ...wbSnapshot({ inputTokens: 20, outputTokens: 2, cacheReadTokens: 1, cacheWriteTokens: 0, credits: 0.125 }) },
+  ]);
+  writeRun(workbuddyDir, "transcript-child", { logPath: childLog, model: "hy4flash-free", startedAt: timestamp(2_000) }, [
+    { type: "result", ...wbSnapshot({ inputTokens: 30, outputTokens: 3, cacheReadTokens: 2, cacheWriteTokens: 0, credits: 0.0625 }) },
+  ]);
+  writeRun(workbuddyDir, "unmatched", { model: "hy4flash-free", startedAt: timestamp(3_000) }, [
+    { type: "result", ...wbSnapshot({ inputTokens: 999, outputTokens: 999, cacheReadTokens: 0, cacheWriteTokens: 0, credits: 9 }) },
+  ]);
+  // Transcript log path using the WorkBuddy failure header.
+  const otherLog = join(workbuddyDir, "other.log");
+  writeTranscript(antigravityDir, "other", [
+    { type: "SYSTEM_MESSAGE", content: `WorkBuddy 运行失败, 日志: ${otherLog}` },
+  ]);
+  writeRun(workbuddyDir, "workbuddy-failure", { logPath: otherLog, model: "hy4flash-free", startedAt: timestamp(4_000) }, [
+    { type: "result", ...wbSnapshot({ inputTokens: 40, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0, credits: 0.5 }) },
+  ]);
+  const runs = (id: string) => detail(engine, id).externalCosts.runs?.map(
+    ({ runId, sourceConversationId, fromSubagent, matchSource, tool, credits }) =>
+      [runId, sourceConversationId, fromSubagent, matchSource, tool, credits],
+  );
+  assert.deepEqual(runs("root"), [
+    ["workbuddy-failure", "other", true, "transcript", "workbuddy", 0.5],
+    ["transcript-child", "grandchild", true, "transcript", "workbuddy", 0.0625],
+    ["env-child", "child", true, "env", "workbuddy", 0.125],
+    ["env-root", "root", false, "env", "workbuddy", 0.25],
+  ]);
+  assert.deepEqual(runs("child"), [["env-child", "child", false, "env", "workbuddy", 0.125]]);
+  assert.deepEqual(runs("grandchild"), [
+    ["transcript-child", "grandchild", false, "transcript", "workbuddy", 0.0625],
+  ]);
+  const global = engine.getGlobalOverview("all").externalCosts;
+  assert.equal(global.workbuddy.runCount, 5);
+  assert.equal(global.workbuddy.totalCredits, 9.9375);
+  const rootCosts = detail(engine, "root").externalCosts;
+  assert.equal(rootCosts.workbuddy.totalCredits, 0.9375);
+  assert.equal(rootCosts.totalEstimatedCostUsd, 0);
+});
+
+test("default protected dirs forbid settings writes into WorkBuddy and CodeBuddy directories", (t) => {
+  const { antigravityDir, codexDir, dshDir, workbuddyDir } = fixture(t);
+  for (const dir of [
+    join(homedir(), ".ask-workbuddy"), join(homedir(), ".codebuddy"),
+    join(homedir(), ".workbuddy"), join(homedir(), ".workbuddy-ai"),
+  ]) {
+    assert.throws(
+      () => createContextMonitorServer({
+        antigravityDir, codexDir, dshDir, workbuddyDir,
+        dataDir: join(dir, "plugin"), loadHtml: () => "",
+      }),
+      /must be outside/,
+    );
+  }
+  assert.throws(
+    () => createContextMonitorServer({
+      antigravityDir, codexDir, dshDir, workbuddyDir,
+      dataDir: workbuddyDir, loadHtml: () => "",
+    }),
+    /must be outside ask-codex and ask-dsh data directories/,
+  );
+});
+
+test("stdio CLI --workbuddy-dir overrides AGY_ASK_WORKBUDDY_DIR and reports WorkBuddy credits", async (t) => {
+  const { antigravityDir, dataDir, codexDir, dshDir, workbuddyDir } = fixture(t);
+  writeTranscript(antigravityDir, "wb-cli", [turn(1, 30_000, 0)]);
+  writeRun(workbuddyDir, "cli-wb", { model: "cli-workbuddy", startedAt: timestamp(0), agyConversationId: "wb-cli" }, [
+    { type: "result", ...wbSnapshot({ inputTokens: 8, outputTokens: 2, cacheReadTokens: 1, cacheWriteTokens: 1, credits: 0.75 }) },
+  ]);
+  const htmlPath = join(dirname(antigravityDir), "wb-monitor.html");
+  writeFileSync(htmlPath, "<title>wb-cli</title>");
+  const entry = fileURLToPath(new URL("../src/server/mcp-server.ts", import.meta.url));
+  const client = new Client({ name: "wb-stdio-test", version: "1.0.0" });
+  t.after(() => client.close());
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      "--experimental-strip-types", entry, "--antigravity-dir", antigravityDir, "--data-dir", dataDir,
+      "--codex-dir", codexDir, "--dsh-dir", dshDir, "--workbuddy-dir", workbuddyDir,
+    ],
+    env: {
+      AGY_DATA_DIR: join(dirname(antigravityDir), "unused-source"),
+      AGY_ASK_WORKBUDDY_DIR: join(dirname(workbuddyDir), "unused-workbuddy"),
+      AGY_CONTEXT_MONITOR_HTML: htmlPath,
+    },
+    stderr: "pipe",
+  });
+  await client.connect(transport);
+  const session = await client.callTool({ name: "ctx_get_session_detail", arguments: { conversationId: "wb-cli" } });
+  const costs = (session.structuredContent as { session: SessionDetail | null }).session?.externalCosts;
+  assert.deepEqual(costs?.workbuddy.models, ["cli-workbuddy"]);
+  assert.equal(costs?.workbuddy.totalCredits, 0.75);
+  assert.deepEqual(costs?.runs?.map(({ runId, tool, credits }) => [runId, tool, credits]), [
+    ["cli-wb", "workbuddy", 0.75],
+  ]);
 });
 
 test("side-pane surface lock hides global view and allows only current session tree including its subagents", () => {

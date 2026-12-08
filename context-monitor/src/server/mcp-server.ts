@@ -58,6 +58,7 @@ interface ServerOptions {
   dataDir: string;
   codexDir?: string;
   dshDir?: string;
+  workbuddyDir?: string;
   fetchImpl?: typeof fetch;
   loadHtml: () => string | Promise<string>;
 }
@@ -67,6 +68,10 @@ const DEFAULT_PROTECTED_DIRS = [
   join(homedir(), ".gemini", "antigravity"),
   join(homedir(), ".ask-codex"),
   join(homedir(), ".ask-dsh"),
+  join(homedir(), ".ask-workbuddy"),
+  join(homedir(), ".codebuddy"),
+  join(homedir(), ".workbuddy"),
+  join(homedir(), ".workbuddy-ai"),
 ];
 
 export { isInsideDirectory };
@@ -80,10 +85,12 @@ export function resolveSafeDataDir(
 }
 
 export function createContextMonitorServer({
-  antigravityDir, dataDir, codexDir, dshDir, fetchImpl, loadHtml,
+  antigravityDir, dataDir, codexDir, dshDir, workbuddyDir, fetchImpl, loadHtml,
 }: ServerOptions): McpServer {
-  const externalDirs = resolveExternalToolDirs(codexDir, dshDir);
-  const protectedDirs = [...new Set([...DEFAULT_PROTECTED_DIRS, externalDirs.codexDir, externalDirs.dshDir])];
+  const externalDirs = resolveExternalToolDirs(codexDir, dshDir, workbuddyDir);
+  const protectedDirs = [...new Set([
+    ...DEFAULT_PROTECTED_DIRS, externalDirs.codexDir, externalDirs.dshDir, externalDirs.workbuddyDir,
+  ])];
   const safeDataDir = resolveSafeDataDir(dataDir, antigravityDir, ...protectedDirs);
   const server = new McpServer({ name: "agy-context-monitor", version: "1.0.0" });
   const engine = createDataEngine({ antigravityDir, dataDir: safeDataDir, ...externalDirs });
@@ -211,12 +218,17 @@ async function main(): Promise<void> {
     options: {
       "data-dir": { type: "string" }, "antigravity-dir": { type: "string" },
       "codex-dir": { type: "string" }, "dsh-dir": { type: "string" },
+      "workbuddy-dir": { type: "string" },
     },
   });
   const defaultAntigravityDir = join(homedir(), ".gemini", "antigravity");
   const antigravityDir = values["antigravity-dir"] || process.env.AGY_DATA_DIR || defaultAntigravityDir;
-  const externalDirs = resolveExternalToolDirs(values["codex-dir"], values["dsh-dir"]);
-  const allProtected = [antigravityDir, ...DEFAULT_PROTECTED_DIRS, externalDirs.codexDir, externalDirs.dshDir];
+  const externalDirs = resolveExternalToolDirs(
+    values["codex-dir"], values["dsh-dir"], values["workbuddy-dir"] || process.env.AGY_ASK_WORKBUDDY_DIR,
+  );
+  const allProtected = [
+    antigravityDir, ...DEFAULT_PROTECTED_DIRS, externalDirs.codexDir, externalDirs.dshDir, externalDirs.workbuddyDir,
+  ];
   const requestedDataDir = values["data-dir"] || process.env.AGY_CONTEXT_MONITOR_DATA_DIR || DEFAULT_DATA_DIR;
   const dataDir = allProtected.some((dir) => isInsideDirectory(requestedDataDir, dir))
     ? DEFAULT_DATA_DIR
@@ -225,6 +237,7 @@ async function main(): Promise<void> {
   const htmlPath = process.env.AGY_CONTEXT_MONITOR_HTML || join(here, "monitor.html");
   const server = createContextMonitorServer({
     antigravityDir, dataDir, codexDir: values["codex-dir"], dshDir: values["dsh-dir"],
+    workbuddyDir: externalDirs.workbuddyDir,
     loadHtml: () => readFileSync(htmlPath, "utf8"),
   });
   await server.connect(new StdioServerTransport());

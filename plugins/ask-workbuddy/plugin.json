@@ -1,0 +1,11 @@
+{
+  "name": "ask-workbuddy",
+  "displayName": "Ask WorkBuddy",
+  "description": "将编码、续聊、只读终审与联网调研任务通过官方 CodeBuddy Code CLI（WorkBuddy 同源引擎）派发执行，含 WorkBuddy 实时监控看板。",
+  "version": "1.0.0",
+  "suggestedPrompts": [
+    "用 ask-workbuddy --check 检查本机 CodeBuddy / WorkBuddy CLI 连通性",
+    "用 ask-workbuddy 派 WorkBuddy 在当前目录完成指定开发任务",
+    "用 ask-workbuddy --review 让 WorkBuddy 只读终审当前 git 仓库改动"
+  ]
+}

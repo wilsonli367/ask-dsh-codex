@@ -28926,7 +28926,7 @@ function collectLogPaths(type, content, paths) {
     heredocs.push({ start, end: end.exec(content)?.index ?? content.length });
   }
   const outsidePreview = (index) => !heredocs.some(({ start, end }) => index >= start && index < end);
-  const reportDividerMatch = [...content.matchAll(/(?:^|\r?\n)-----\s*(?:GPT|DeepSeek)\s*的汇报\s*-----/g)].find((match) => outsidePreview(match.index + (match[0].match(/^\r?\n/)?.[0].length ?? 0)));
+  const reportDividerMatch = [...content.matchAll(/(?:^|\r?\n)-----\s*(?:GPT|DeepSeek|WorkBuddy)\s*的汇报\s*-----/g)].find((match) => outsidePreview(match.index + (match[0].match(/^\r?\n/)?.[0].length ?? 0)));
   const scanContent = reportDividerMatch ? content.slice(0, reportDividerMatch.index) : content;
   const pairedHead = /(?:^|\r?\n)Command exited with code \d+\.?[ \t]*\r?\n(?:[ \t]*\r?\n)*Command output:[ \t]*(?:\r?\n|$)/g;
   const singleHead = /^(?:Command output:|Command exited with code \d+\.?)[ \t]*\r?$/gm;
@@ -28940,7 +28940,7 @@ function collectLogPaths(type, content, paths) {
   if (!head && (type === "GENERIC" || heads.length)) return;
   const rawOutput = head ? scanContent.slice(head.index + head[0].length) : scanContent;
   const headerRegion = rawOutput.split(/\r?\n/).slice(0, 8).join("\n");
-  const pathPattern = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"\x60<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
+  const pathPattern = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek|WorkBuddy)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"\x60<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
   for (const match of headerRegion.matchAll(pathPattern)) {
     const logPath = normalizeLogPath(match[1]);
     if (logPath) paths.add(logPath);
@@ -28950,10 +28950,11 @@ function matchCliTarget(word) {
   const base = (word.split(/[\\/]/).pop() || "").replace(/\.(?:cmd|exe|bat|mjs)$/i, "").toLowerCase();
   if (base === "ask-codex") return "codex";
   if (base === "ask-dsh") return "dsh";
+  if (base === "ask-workbuddy") return "workbuddy";
   return void 0;
 }
 function collectCommands(line, timestamp, commands) {
-  if (!line.includes("ask-codex") && !line.includes("ask-dsh")) return;
+  if (!line.includes("ask-codex") && !line.includes("ask-dsh") && !line.includes("ask-workbuddy")) return;
   const token = /[ \t\r]+|[;\n|&]+|[<>]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s'"\\;|&<>$`\n]|[^\s'"\\;|&<>]|\\)+/gy;
   let words = [];
   let redirected = false;
@@ -29791,14 +29792,219 @@ function upsertItem(byId, list, next) {
     list.push(next);
   }
 }
+function parseWorkbuddyEvents(jsonlText, meta) {
+  let sessionId = meta.sessionId || "";
+  let workdir = meta.workdir || "";
+  let finalText = "";
+  let currentStepLabel = meta.status === "running" ? "\u542F\u52A8\u4E2D" : "";
+  let derivedStatus;
+  const usage = emptyUsage();
+  const items = [];
+  const byCallId = /* @__PURE__ */ new Map();
+  const applyCostTotal = (total) => {
+    const cost = fieldsOf(total);
+    const u2 = fieldsOf(cost.usage);
+    if (Object.keys(u2).length === 0 && Object.keys(cost).length === 0) return;
+    usage.inputTokens = num(u2.inputTokens);
+    usage.outputTokens = num(u2.outputTokens);
+    usage.cacheReadTokens = num(u2.cacheReadTokens);
+    usage.cacheWriteTokens = num(u2.cacheWriteTokens);
+    usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens;
+    const modelCalls = num(cost.modelCalls);
+    usage.steps = modelCalls > 0 ? Math.max(usage.steps, Math.floor(modelCalls)) : Math.max(usage.steps, 1);
+    if (cost.hasCredits === false) {
+      usage.credits = void 0;
+    } else if (typeof cost.credits === "number" && Number.isFinite(cost.credits)) {
+      usage.credits = cost.credits;
+    }
+  };
+  const applyRawUsage = (rawUsage) => {
+    const u2 = fieldsOf(rawUsage);
+    if (Object.keys(u2).length === 0) return;
+    const rawInput = num(u2.input_tokens);
+    const cacheRead = num(u2.cache_read_input_tokens);
+    const cacheWrite = num(u2.cache_creation_input_tokens);
+    const output = num(u2.output_tokens);
+    usage.inputTokens = rawInput >= cacheRead ? rawInput - cacheRead : rawInput;
+    usage.outputTokens = output;
+    usage.cacheReadTokens = cacheRead;
+    usage.cacheWriteTokens = cacheWrite;
+    usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens;
+    usage.steps = Math.max(usage.steps, 1);
+  };
+  for (const rawLine of jsonlText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) continue;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof ev.session_id === "string" && ev.session_id) sessionId = ev.session_id;
+    if (typeof ev.cwd === "string" && ev.cwd && !workdir) workdir = ev.cwd;
+    const type = ev.type;
+    if (type === "assistant") {
+      const content = Array.isArray(ev.message && fieldsOf(ev.message).content) ? fieldsOf(ev.message).content : [];
+      for (const rawBlock of content) {
+        const block = fieldsOf(rawBlock);
+        if (block.type === "thinking") {
+          const text = String(block.thinking ?? "").trim();
+          if (text) {
+            currentStepLabel = "\u601D\u8003\u4E2D";
+            items.push({
+              id: `think-${items.length}`,
+              kind: "thinking",
+              title: "\u601D\u8003\u8FC7\u7A0B",
+              detail: clip(block.thinking, MAX_DETAIL_CHARS),
+              status: "completed"
+            });
+          }
+        } else if (block.type === "tool_use") {
+          const callId = String(block.id || `call-${items.length}`);
+          const tool = String(block.name || "tool").toLowerCase();
+          const input = fieldsOf(block.input);
+          const fmt = formatToolTitle(formatWorkbuddyTool(tool), input);
+          const itemTitle = workbuddyToolTitle(tool, input, fmt);
+          currentStepLabel = itemTitle;
+          const item = {
+            id: callId,
+            kind: classifyWorkbuddyTool(tool),
+            title: itemTitle,
+            detail: fmt.detail,
+            status: "running",
+            filePath: fmt.filePath
+          };
+          byCallId.set(callId, item);
+          items.push(item);
+        } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+          finalText = block.text.trim();
+        }
+      }
+    } else if (type === "user") {
+      const content = Array.isArray(ev.message && fieldsOf(ev.message).content) ? fieldsOf(ev.message).content : [];
+      for (const rawBlock of content) {
+        const block = fieldsOf(rawBlock);
+        if (block.type !== "tool_result") continue;
+        const callId = String(block.tool_use_id ?? "");
+        const existing = byCallId.get(callId);
+        const output = clip(toolResultText(block.content), MAX_OUTPUT_CHARS);
+        const status = block.is_error === true ? "failed" : "completed";
+        if (existing) {
+          existing.status = status;
+          existing.output = output;
+        } else {
+          items.push({
+            id: `res-${items.length}`,
+            kind: "command",
+            title: "\u5DE5\u5177\u8F93\u51FA",
+            output,
+            status
+          });
+        }
+      }
+    } else if (type === "system" && ev.subtype === "usage_update") {
+      const metaObj = fieldsOf(ev._meta);
+      const sessionTotal = fieldsOf(metaObj["codebuddy.ai/sessionCost"]).total;
+      if (Object.keys(fieldsOf(sessionTotal)).length > 0) {
+        applyCostTotal(sessionTotal);
+      } else {
+        const turnTotal = fieldsOf(fieldsOf(metaObj["codebuddy.ai/turnUsage"]).total);
+        applyRawUsage(turnTotal.usage);
+        if (turnTotal.creditStatus === "known" && typeof turnTotal.credits === "number" && Number.isFinite(turnTotal.credits)) {
+          usage.credits = turnTotal.credits;
+        }
+      }
+    } else if (type === "result") {
+      if (typeof ev.result === "string" && ev.result.trim()) finalText = ev.result.trim();
+      if (ev.is_error === true || ev.subtype === "error_during_execution") {
+        derivedStatus = "failed";
+        const errors = Array.isArray(ev.errors) ? ev.errors : [];
+        for (const error40 of errors) {
+          items.push({
+            id: `err-${items.length}`,
+            kind: "error",
+            title: "\u6267\u884C\u5931\u8D25",
+            detail: clip(error40, MAX_DETAIL_CHARS),
+            status: "failed"
+          });
+        }
+      } else if (ev.subtype === "success") {
+        derivedStatus = "completed";
+      }
+      const metaCost = fieldsOf(fieldsOf(ev._meta)["codebuddy.ai/sessionCost"]).total;
+      if (Object.keys(fieldsOf(metaCost)).length > 0) {
+        applyCostTotal(metaCost);
+      } else {
+        applyRawUsage(ev.usage);
+      }
+    }
+  }
+  return {
+    sessionId,
+    workdir,
+    timeline: items.slice(-MAX_TIMELINE_ITEMS),
+    finalText,
+    usage: finalizeUsage(usage),
+    stepCount: Math.max(items.length, usage.steps),
+    currentStepLabel: derivedStatus ? "\u5DF2\u5B8C\u6210" : currentStepLabel,
+    derivedStatus
+  };
+}
+function fieldsOf(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+function num(value) {
+  const n = Number(value ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+function toolResultText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map((part) => {
+      const p2 = fieldsOf(part);
+      return p2.type === "text" && typeof p2.text === "string" ? p2.text : "";
+    }).filter(Boolean).join("\n");
+  }
+  return "";
+}
+function classifyWorkbuddyTool(tool) {
+  if (tool === "bash" || tool === "powershell") return "command";
+  if (tool === "websearch" || tool === "webfetch") return "web";
+  return "file_op";
+}
+function formatWorkbuddyTool(tool) {
+  if (tool === "bash") return "bash";
+  if (tool === "powershell") return "powershell";
+  if (tool === "websearch") return "web_search";
+  if (tool === "webfetch") return "web_fetch";
+  return tool;
+}
+function workbuddyToolTitle(tool, input, fmt) {
+  const command = typeof input.command === "string" && input.command.trim() ? input.command.trim() : "";
+  const description = typeof input.description === "string" && input.description.trim() ? input.description.trim() : "";
+  const target = ["file_path", "path", "query", "url"].map((key) => typeof input[key] === "string" ? input[key] : "").find((value) => value.trim());
+  if (description) return clip(description, 80);
+  if (command) return `${tool}: ${clip(command, 80)}`;
+  if (target) return `${tool}: ${clip(target, 80)}`;
+  return fmt.title;
+}
 function parseEventsByTarget(target, jsonlText, meta) {
-  return target === "dsh" ? parseDshEvents(jsonlText, meta) : parseCodexEvents(jsonlText, meta);
+  if (target === "dsh") return parseDshEvents(jsonlText, meta);
+  if (target === "workbuddy") return parseWorkbuddyEvents(jsonlText, meta);
+  return parseCodexEvents(jsonlText, meta);
 }
 
 // src/runs-store.ts
 var SAFE_ID = /^[A-Za-z0-9._-]+$/;
 function defaultBaseDir(target) {
-  return target === "dsh" ? process.env.ASK_DSH_HOME || join3(homedir2(), ".ask-dsh") : process.env.ASK_CODEX_HOME || join3(homedir2(), ".ask-codex");
+  if (target === "dsh") {
+    return process.env.ASK_DSH_HOME || join3(homedir2(), ".ask-dsh");
+  }
+  if (target === "workbuddy") {
+    return process.env.ASK_WORKBUDDY_HOME || join3(homedir2(), ".ask-workbuddy");
+  }
+  return process.env.ASK_CODEX_HOME || join3(homedir2(), ".ask-codex");
 }
 function runsDirOf(baseDir) {
   return join3(baseDir, "runs");
@@ -29854,7 +30060,7 @@ function buildSummary(target, meta, parsed, attribution) {
     pid: meta.pid,
     mode: meta.mode || "work",
     workdir: parsed.workdir || meta.workdir || "",
-    provider: meta.provider || (target === "dsh" ? "deepseek" : "codex"),
+    provider: meta.provider || (target === "dsh" ? "deepseek" : target === "workbuddy" ? "workbuddy" : "codex"),
     model: meta.model || "default",
     sessionId: parsed.sessionId || meta.sessionId || "",
     status,
@@ -29978,22 +30184,41 @@ function extractExeBaseName(raw) {
   const base = (stripped.split(/[\\/]/).pop() || "").trim();
   return base.replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
 }
-function firstCommandToken(fullCmd) {
-  const trimmed2 = fullCmd.trim();
-  if (!trimmed2) return "";
-  if (trimmed2.startsWith('"')) {
-    const end = trimmed2.indexOf('"', 1);
-    return end > 1 ? trimmed2.slice(1, end) : trimmed2.slice(1);
+function tokenizeCommandLine(fullCmd) {
+  const tokens = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m2;
+  while ((m2 = re.exec(fullCmd)) !== null) {
+    tokens.push(m2[1] ?? m2[2] ?? m2[3] ?? "");
   }
-  return trimmed2.split(/\s+/)[0] || "";
+  return tokens;
 }
 function matchesTargetExecutable(comm, fullCmd, target) {
   if (!fullCmd || fullCmd.includes("mcp-server.mjs")) return false;
+  const argv = tokenizeCommandLine(fullCmd);
   const binName = extractExeBaseName(comm);
-  const argv0Name = extractExeBaseName(firstCommandToken(fullCmd));
+  const argv0Name = extractExeBaseName(argv[0] || "");
   const normalizedCmd = fullCmd.replace(/\\/g, "/").toLowerCase();
   if (target === "dsh") {
     return binName === "dsh" || binName === "ask-dsh" || argv0Name === "dsh" || argv0Name === "ask-dsh" || normalizedCmd.includes("/cli/bin/dsh") || normalizedCmd.includes("dsh-desktop-host/lib/cli.js") || normalizedCmd.includes("/scripts/ask-dsh.mjs");
+  }
+  if (target === "workbuddy") {
+    if (binName === "codebuddy" || binName === "ask-workbuddy" || argv0Name === "codebuddy" || argv0Name === "ask-workbuddy") {
+      return true;
+    }
+    const isNode = binName === "node" || argv0Name === "node";
+    if (!isNode) return false;
+    let scriptArg = "";
+    for (let i = 1; i < argv.length; i++) {
+      const tok = argv[i];
+      if (!tok) continue;
+      if (tok === "--optimize-for-size" || /^--[A-Za-z0-9-]+=/.test(tok)) continue;
+      if (tok.startsWith("-")) return false;
+      scriptArg = tok;
+      break;
+    }
+    const scriptName = extractExeBaseName(scriptArg);
+    return scriptName === "codebuddy" || scriptName === "codebuddy-lowmem" || scriptName === "codebuddy-lite-wb.mjs" || scriptName === "ask-workbuddy.mjs";
   }
   return binName === "codex" || binName === "ask-codex" || argv0Name === "codex" || argv0Name === "ask-codex" || normalizedCmd.includes("/codexcli.app/contents/macos/codex") || normalizedCmd.includes("/@openai/codex/bin/codex.js") || normalizedCmd.includes("/scripts/ask-codex.mjs");
 }
@@ -30173,12 +30398,26 @@ function persistAbortedMetaIfRunning(runsDir, metaPath, runId, target) {
 // src/config-store.ts
 var SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 var EFFORTS = /* @__PURE__ */ new Set(["low", "medium", "high", "xhigh"]);
+var WORKBUDDY_EFFORTS = /* @__PURE__ */ new Set([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+]);
 var MAX_CONFIG_BYTES = 32768;
 var MAX_CLIENT_SUGGESTION_BYTES = 1024 * 1024;
 var MAX_META_SUGGESTION_BYTES = 256 * 1024;
 var MAX_HISTORY_SCAN_FILES = 200;
 function getDefaultConfig(target) {
-  return target === "codex" ? { workModel: "gpt-6.2-sol", reviewModel: "gpt-6.2-astra", effort: "high" } : { workModel: "deepseek-v4.1-flash", reviewModel: "deepseek-v4-pro", provider: "", workProvider: "", reviewProvider: "" };
+  if (target === "codex") {
+    return { workModel: "gpt-6.2-sol", reviewModel: "gpt-6.2-astra", effort: "high" };
+  }
+  if (target === "workbuddy") {
+    return { workModel: "hy4flash-free", reviewModel: "hy4flash-free", effort: "high" };
+  }
+  return { workModel: "deepseek-v4.1-flash", reviewModel: "deepseek-v4-pro", provider: "", workProvider: "", reviewProvider: "" };
 }
 function isSafeName(value) {
   return typeof value === "string" && SAFE_NAME.test(value);
@@ -30200,6 +30439,12 @@ function validateAndNormalizeConfig(target, input) {
   if (!isSafeName(reviewModel)) throw new Error("\u5BA1\u67E5\u6A21\u578B\u540D\u79F0\u4E3A\u7A7A\u6216\u5305\u542B\u975E\u6CD5\u5B57\u7B26\uFF0C\u957F\u5EA6\u987B\u4E3A 1 \u81F3 120 \u4E2A\u5B57\u7B26\u3002");
   if (target === "codex") {
     if (!isEffort(raw.effort)) throw new Error("\u63A8\u7406\u5F3A\u5EA6\u5FC5\u987B\u4E3A low\u3001medium\u3001high \u6216 xhigh\u3002");
+    return { workModel, reviewModel, effort: raw.effort };
+  }
+  if (target === "workbuddy") {
+    if (!WORKBUDDY_EFFORTS.has(raw.effort)) {
+      throw new Error("\u63A8\u7406\u5F3A\u5EA6\u5FC5\u987B\u4E3A minimal\u3001low\u3001medium\u3001high\u3001xhigh \u6216 max\u3002");
+    }
     return { workModel, reviewModel, effort: raw.effort };
   }
   const provider = raw.provider === void 0 ? "" : raw.provider;
@@ -30261,8 +30506,15 @@ function loadConfig(target, baseDir = defaultBaseDir(target)) {
   const raw = readJsonFields(join4(directory, "config.json"), MAX_CONFIG_BYTES);
   const workModel = isSafeName(raw.workModel) ? raw.workModel : defaults.workModel;
   const reviewModel = isSafeName(raw.reviewModel) ? raw.reviewModel : defaults.reviewModel;
-  if ("effort" in defaults) {
+  if (target === "codex") {
     return { workModel, reviewModel, effort: isEffort(raw.effort) ? raw.effort : defaults.effort };
+  }
+  if (target === "workbuddy") {
+    return {
+      workModel,
+      reviewModel,
+      effort: WORKBUDDY_EFFORTS.has(raw.effort) ? raw.effort : defaults.effort
+    };
   }
   const provider = isProvider(raw.provider) ? raw.provider : defaults.provider;
   const workProvider = raw.workProvider === void 0 ? provider : raw.workProvider;
@@ -30318,6 +30570,21 @@ function isInsideDir(candidatePath, rootDir) {
   }
   return false;
 }
+function normalizeForCompare(p2) {
+  return process.platform === "darwin" || process.platform === "win32" ? p2.toLowerCase() : p2;
+}
+function isSameDir(candidate, protectedRoot) {
+  const realCand = canonicalizePath(candidate);
+  const realRoot = canonicalizePath(protectedRoot);
+  if (normalizeForCompare(realCand) === normalizeForCompare(realRoot)) return true;
+  try {
+    const a = lstatSync3(realCand);
+    const b = lstatSync3(realRoot);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
 function protectedNativeDirs(clientHomeDir) {
   const home = homedir3();
   const raw = [
@@ -30327,17 +30594,35 @@ function protectedNativeDirs(clientHomeDir) {
     process.env.CODEX_HOME,
     join4(home, ".dsh"),
     process.env.DSH_HOME,
+    join4(home, ".codebuddy"),
+    process.env.CODEBUDDY_HOME,
+    join4(home, ".workbuddy"),
+    join4(home, ".workbuddy-ai"),
     clientHomeDir
   ];
-  const unique = /* @__PURE__ */ new Set();
+  const homePath = canonicalizePath(home);
+  const subtrees = /* @__PURE__ */ new Set();
+  const exactOnly = /* @__PURE__ */ new Set();
   for (const dir of raw) {
-    if (typeof dir === "string" && dir.length > 0) unique.add(canonicalizePath(dir));
+    if (typeof dir !== "string" || dir.length === 0) continue;
+    const canon = canonicalizePath(dir);
+    if (normalizeForCompare(canon) === normalizeForCompare(homePath) || canon === dirname2(canon)) {
+      exactOnly.add(canon);
+    } else {
+      subtrees.add(canon);
+    }
   }
-  return [...unique];
+  return { subtrees: [...subtrees], exactOnly: [...exactOnly] };
 }
 function assertNotProtectedDir(directory, clientHomeDir) {
-  for (const root of protectedNativeDirs(clientHomeDir)) {
+  const { subtrees, exactOnly } = protectedNativeDirs(clientHomeDir);
+  for (const root of subtrees) {
     if (isInsideDir(directory, root)) {
+      throw new Error("\u62D2\u7EDD\u5199\u5165\u6216\u4FEE\u6539\u53D7\u4FDD\u62A4\u7684\u539F\u751F\u914D\u7F6E\u76EE\u5F55\u3002");
+    }
+  }
+  for (const root of exactOnly) {
+    if (isSameDir(directory, root)) {
       throw new Error("\u62D2\u7EDD\u5199\u5165\u6216\u4FEE\u6539\u53D7\u4FDD\u62A4\u7684\u539F\u751F\u914D\u7F6E\u76EE\u5F55\u3002");
     }
   }
@@ -30405,6 +30690,80 @@ function addCatalogModels(models, path, limit) {
     const { slug, id } = fields(entry);
     addSuggestion(models, isSafeName(slug) ? slug : id);
   }
+}
+var WORKBUDDY_FALLBACK_MODELS = [
+  { id: "hy4flash-free", name: "Hy4 flash", credits: "x0.00 credits" },
+  { id: "hy4std", name: "Hy4 std" },
+  { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
+  { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro" },
+  { id: "glm-5.3-flash", name: "GLM 5.3 Flash" },
+  { id: "glm-5.4", name: "GLM 5.4" },
+  { id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro" },
+  { id: "minimax-m4", name: "MiniMax M4" }
+];
+var WORKBUDDY_SENSITIVE_FILE = /token|auth|secret|cookie|cred|key/i;
+function readWorkbuddyModels(clientHomeDir) {
+  const root = join4(clientHomeDir, "local_storage");
+  let files;
+  try {
+    if (!lstatSync3(root).isDirectory()) return [];
+    files = readdirSync3(root).filter((file2) => /^entry_.*\.info$/i.test(file2) && !WORKBUDDY_SENSITIVE_FILE.test(file2)).sort();
+  } catch {
+    return [];
+  }
+  const result = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const file2 of files) {
+    const path = join4(root, file2);
+    const text = readRegularFile(path, MAX_CLIENT_SUGGESTION_BYTES);
+    if (!text) continue;
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    const found = [];
+    const pushModels = (modelArray) => {
+      if (!Array.isArray(modelArray)) return;
+      for (const rawModel of modelArray) {
+        const model = fields(rawModel);
+        if (!isSafeName(model.id)) continue;
+        if (model.credits === void 0 && model.vendor === void 0) continue;
+        const option = {
+          id: model.id,
+          name: typeof model.name === "string" && model.name.trim() ? model.name.trim().slice(0, 120) : model.id
+        };
+        if (typeof model.credits === "string") option.credits = model.credits;
+        found.push(option);
+        if (found.length >= 200) return;
+      }
+    };
+    const visit = (node, depth) => {
+      if (depth > 12 || found.length >= 200) return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item, depth + 1);
+        return;
+      }
+      if (!node || typeof node !== "object") return;
+      const record2 = fields(node);
+      if (Array.isArray(record2.data)) {
+        for (const dataEntry of record2.data) {
+          pushModels(fields(dataEntry).models);
+        }
+      } else if (record2.data && typeof record2.data === "object") {
+        pushModels(fields(record2.data).models);
+      }
+      for (const value of Object.values(record2)) visit(value, depth + 1);
+    };
+    visit(data, 0);
+    for (const option of found) {
+      if (seen.has(option.id)) continue;
+      seen.add(option.id);
+      result.push(option);
+    }
+  }
+  return result;
 }
 function* yamlEntries(lines, indent = lines[0]?.search(/[^ ]/) ?? 0) {
   for (let start = 0; start < lines.length; ) {
@@ -30543,11 +30902,12 @@ function historyFiles(baseDir, runsDir) {
     return [];
   }
 }
-function discoverSuggestions(target, baseDir, clientHomeDir = target === "codex" ? process.env.CODEX_HOME || join4(homedir3(), ".codex") : process.env.DSH_HOME || join4(homedir3(), ".dsh")) {
-  const models = new Set(target === "codex" ? ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-sol-sale", "gpt-6.2-astra-sale"] : ["deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-flash"]);
+function discoverSuggestions(target, baseDir, clientHomeDir = target === "codex" ? process.env.CODEX_HOME || join4(homedir3(), ".codex") : target === "workbuddy" ? process.env.CODEBUDDY_HOME || join4(homedir3(), ".codebuddy") : process.env.DSH_HOME || join4(homedir3(), ".dsh")) {
+  const models = new Set(target === "codex" ? ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-sol-sale", "gpt-6.2-astra-sale"] : target === "workbuddy" ? [] : ["deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-flash"]);
   const catalog = /* @__PURE__ */ new Map();
   const disabledProviders = /* @__PURE__ */ new Set();
   let desktopDefault;
+  let workbuddyModels;
   if (target === "codex") {
     addCatalogModels(models, join4(clientHomeDir, "cc-switch-model-catalog.json"));
     addCatalogModels(models, join4(clientHomeDir, "models_cache.json"), 20);
@@ -30555,6 +30915,10 @@ function discoverSuggestions(target, baseDir, clientHomeDir = target === "codex"
     for (const match of toml.matchAll(/^[ \t]*model[ \t]*=[ \t]*"([^"\r\n]*)"[ \t]*(?:#[^\r\n]*)?\r?$/gm)) {
       addSuggestion(models, match[1]);
     }
+  } else if (target === "workbuddy") {
+    workbuddyModels = readWorkbuddyModels(clientHomeDir);
+    if (workbuddyModels.length === 0) workbuddyModels = [...WORKBUDDY_FALLBACK_MODELS];
+    for (const model of workbuddyModels) models.add(model.id);
   } else {
     const patch = readRegularFile(join4(clientHomeDir, "profiles", "desktop", "cordis.patch.yml"), MAX_CLIENT_SUGGESTION_BYTES) ?? "";
     desktopDefault = readDshDesktopCatalog(patch, catalog, disabledProviders);
@@ -30576,6 +30940,14 @@ function discoverSuggestions(target, baseDir, clientHomeDir = target === "codex"
     for (const model of provider.models) models.add(model.id);
   }
   for (const model of historyModels) models.add(model);
+  if (target === "workbuddy") {
+    for (const model of historyModels) {
+      if (!workbuddyModels.some((entry) => entry.id === model)) {
+        workbuddyModels.push({ id: model, name: model });
+      }
+    }
+    return { suggestedModels: [...models], workbuddyModels };
+  }
   if (target === "codex") return { suggestedModels: [...models] };
   return {
     suggestedModels: [...models],
@@ -30723,7 +31095,7 @@ function fitPayloadUnderLimit(payload, maxBytes = MAX_RESULT_BYTES) {
   return next;
 }
 
-// src/mcp-server.ts
+// src/mcp-server-target.ts
 function getTargetConfig(target) {
   if (target === "dsh") {
     return {
@@ -30740,6 +31112,21 @@ function getTargetConfig(target) {
       resetConfigToolName: "dsh_reset_config"
     };
   }
+  if (target === "workbuddy") {
+    return {
+      target: "workbuddy",
+      title: "WorkBuddy \u76D1\u63A7",
+      serverName: "ask-workbuddy-monitor",
+      resourceUri: "ui://ask-workbuddy/monitor.html",
+      openToolName: "open_workbuddy_monitor",
+      listToolName: "workbuddy_list_runs",
+      detailToolName: "workbuddy_get_run_detail",
+      abortToolName: "workbuddy_abort_run",
+      getConfigToolName: "workbuddy_get_config",
+      saveConfigToolName: "workbuddy_save_config",
+      resetConfigToolName: "workbuddy_reset_config"
+    };
+  }
   return {
     target: "codex",
     title: "Codex \u76D1\u63A7",
@@ -30754,6 +31141,8 @@ function getTargetConfig(target) {
     resetConfigToolName: "codex_reset_config"
   };
 }
+
+// src/mcp-server.ts
 function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target), antigravityDir = defaultAntigravityDir(), clientHomeDir) {
   const cfg = getTargetConfig(target);
   const directories = { baseDir, antigravityDir };
@@ -30977,8 +31366,8 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
 function parseCliTarget(argv) {
   const idx = argv.indexOf("--target");
   const val = idx !== -1 ? argv[idx + 1] : process.env.ASK_MONITOR_TARGET;
-  if (val === "dsh" || val === "codex") return val;
-  throw new Error('Missing or invalid --target (expected "dsh" or "codex")');
+  if (val === "dsh" || val === "codex" || val === "workbuddy") return val;
+  throw new Error('Missing or invalid --target (expected "dsh", "codex" or "workbuddy")');
 }
 var isMain = Boolean(
   process.argv[1] && realpathSync5(process.argv[1]) === realpathSync5(fileURLToPath(import.meta.url))

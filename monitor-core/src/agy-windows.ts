@@ -174,7 +174,7 @@ function collectLogPaths(type: string, content: string, paths: Set<string>): voi
     heredocs.push({ start, end: end.exec(content)?.index ?? content.length });
   }
   const outsidePreview = (index: number) => !heredocs.some(({ start, end }) => index >= start && index < end);
-  const reportDividerMatch = [...content.matchAll(/(?:^|\r?\n)-----\s*(?:GPT|DeepSeek)\s*的汇报\s*-----/g)]
+  const reportDividerMatch = [...content.matchAll(/(?:^|\r?\n)-----\s*(?:GPT|DeepSeek|WorkBuddy)\s*的汇报\s*-----/g)]
     .find((match) => outsidePreview(match.index + (match[0].match(/^\r?\n/)?.[0].length ?? 0)));
   const scanContent = reportDividerMatch ? content.slice(0, reportDividerMatch.index) : content;
 
@@ -192,7 +192,7 @@ function collectLogPaths(type: string, content: string, paths: Set<string>): voi
 
   const rawOutput = head ? scanContent.slice(head.index + head[0].length) : scanContent;
   const headerRegion = rawOutput.split(/\r?\n/).slice(0, 8).join('\n');
-  const pathPattern = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"\x60<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
+  const pathPattern = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek|WorkBuddy)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"\x60<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
   for (const match of headerRegion.matchAll(pathPattern)) {
     const logPath = normalizeLogPath(match[1]);
     if (logPath) paths.add(logPath);
@@ -203,11 +203,12 @@ function matchCliTarget(word: string): MonitorTarget | undefined {
   const base = (word.split(/[\\/]/).pop() || '').replace(/\.(?:cmd|exe|bat|mjs)$/i, '').toLowerCase();
   if (base === 'ask-codex') return 'codex';
   if (base === 'ask-dsh') return 'dsh';
+  if (base === 'ask-workbuddy') return 'workbuddy';
   return undefined;
 }
 
 function collectCommands(line: string, timestamp: number, commands: CommandCall[]): void {
-  if (!line.includes('ask-codex') && !line.includes('ask-dsh')) return;
+  if (!line.includes('ask-codex') && !line.includes('ask-dsh') && !line.includes('ask-workbuddy')) return;
   // Tokenize plain shell words without expanding anything or evaluating the command.
   const token = /[ \t\r]+|[;\n|&]+|[<>]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s'"\\;|&<>$`\n]|[^\s'"\\;|&<>]|\\)+/gy;
   let words: string[] = [];

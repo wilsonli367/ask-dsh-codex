@@ -90,9 +90,11 @@ export interface ExternalToolStats {
   unpricedLegacyRuns: number;
   /** Total tokens recorded in those legacy unpriced logs */
   unpricedLegacyTokens: number;
+  /** Cumulative WorkBuddy credits (non-negative number); absent for other tools */
+  totalCredits?: number;
 }
 
-export type ExternalToolName = "codex" | "dsh";
+export type ExternalToolName = "codex" | "dsh" | "workbuddy";
 export type ExternalMatchSource = "env" | "transcript";
 
 export interface ExternalRunItem {
@@ -112,6 +114,8 @@ export interface ExternalRunItem {
   totalTokens: number;
   estimatedCostUsd: number;
   cacheSavingsUsd: number;
+  /** Single WorkBuddy run's consumed credits (non-negative number) */
+  credits?: number;
   /** Single-line truncated prompt summary (max 160 chars, empty if unavailable) */
   promptPreview: string;
   /** True when attributed to a descendant subagent of the viewed conversation */
@@ -127,6 +131,7 @@ export interface ExternalRunItem {
 export interface ExternalCostSummary {
   codex: ExternalToolStats;
   dsh: ExternalToolStats;
+  workbuddy: ExternalToolStats;
   totalEstimatedCostUsd: number;
   /** Per-run details (populated only on SessionDetail.externalCosts, sorted by timestamp desc) */
   runs?: ExternalRunItem[];
@@ -245,7 +250,7 @@ export interface SessionDetail {
   /** True if turns were truncated to fit MCP structuredContent payload budget */
   turnsTruncated: boolean;
   totalTurnsOriginal: number;
-  /** ask-codex & ask-dsh runs strictly attributed to this conversation (and its descendant subagents) */
+  /** ask-codex, ask-dsh & ask-workbuddy runs strictly attributed to this conversation (and its descendant subagents) */
   externalCosts: ExternalCostSummary;
 }
 
@@ -284,7 +289,7 @@ export interface GlobalOverview {
   topByPeakContext: SessionSummary[];
   lowestCacheHit: SessionSummary[];
   topByCost: SessionSummary[];
-  /** ask-codex & ask-dsh totals filtered by the selected time range */
+  /** ask-codex, ask-dsh & ask-workbuddy totals filtered by the selected time range */
   externalCosts: ExternalCostSummary;
 }
 

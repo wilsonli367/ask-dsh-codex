@@ -14,9 +14,10 @@ fi
 
 mkdir -p "$PLUGINS_DIR" "$SKILLS_DIR" "$BIN_DIR"
 
-rm -rf "$PLUGINS_DIR/ask-dsh" "$PLUGINS_DIR/ask-codex" "$PLUGINS_DIR/agy-context-monitor"
+rm -rf "$PLUGINS_DIR/ask-dsh" "$PLUGINS_DIR/ask-codex" "$PLUGINS_DIR/ask-workbuddy" "$PLUGINS_DIR/agy-context-monitor"
 cp -R "$ROOT/plugins/ask-dsh" "$PLUGINS_DIR/ask-dsh"
 cp -R "$ROOT/plugins/ask-codex" "$PLUGINS_DIR/ask-codex"
+cp -R "$ROOT/plugins/ask-workbuddy" "$PLUGINS_DIR/ask-workbuddy"
 cp -R "$ROOT/plugins/agy-context-monitor" "$PLUGINS_DIR/agy-context-monitor"
 
 rm -rf "$SKILLS_DIR/gpt-prompt-architect"
@@ -29,10 +30,14 @@ chmod +x \
   "$PLUGINS_DIR/ask-codex/skills/ask-codex/scripts/ask-codex" \
   "$PLUGINS_DIR/ask-codex/skills/ask-codex/scripts/ask-codex.mjs" \
   "$PLUGINS_DIR/ask-codex/dist/mcp-server.mjs" \
+  "$PLUGINS_DIR/ask-workbuddy/skills/ask-workbuddy/scripts/ask-workbuddy" \
+  "$PLUGINS_DIR/ask-workbuddy/skills/ask-workbuddy/scripts/ask-workbuddy.mjs" \
+  "$PLUGINS_DIR/ask-workbuddy/dist/mcp-server.mjs" \
   "$PLUGINS_DIR/agy-context-monitor/dist/mcp-server.mjs"
 
 ln -sf "$PLUGINS_DIR/ask-dsh/skills/ask-dsh/scripts/ask-dsh" "$BIN_DIR/ask-dsh"
 ln -sf "$PLUGINS_DIR/ask-codex/skills/ask-codex/scripts/ask-codex" "$BIN_DIR/ask-codex"
+ln -sf "$PLUGINS_DIR/ask-workbuddy/skills/ask-workbuddy/scripts/ask-workbuddy" "$BIN_DIR/ask-workbuddy"
 
 if [ "$WITH_RULES" -eq 1 ]; then
   if [ -f "$GEMINI_DIR/GEMINI.md" ]; then
@@ -48,10 +53,11 @@ else
 fi
 
 echo "安装完成："
-echo "  - 插件: $PLUGINS_DIR/ask-dsh , $PLUGINS_DIR/ask-codex , $PLUGINS_DIR/agy-context-monitor"
+echo "  - 插件: $PLUGINS_DIR/ask-dsh , $PLUGINS_DIR/ask-codex , $PLUGINS_DIR/ask-workbuddy , $PLUGINS_DIR/agy-context-monitor"
 echo "  - 技能: $SKILLS_DIR/gpt-prompt-architect"
-echo "  - 命令: $BIN_DIR/ask-dsh , $BIN_DIR/ask-codex"
+echo "  - 命令: $BIN_DIR/ask-dsh , $BIN_DIR/ask-codex , $BIN_DIR/ask-workbuddy"
 echo
-echo "下一步请在终端分别自检（确保已登录对应桌面版或配置 API Key）："
+echo "下一步请在终端分别自检（确保已登录对应客户端 / CLI 或配置 API Key）："
 echo "  ask-dsh --check"
 echo "  ask-codex --check"
+echo "  ask-workbuddy --check"

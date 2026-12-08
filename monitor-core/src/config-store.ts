@@ -22,19 +22,27 @@ import { defaultAntigravityDir } from './agy-windows.js';
 import { defaultBaseDir, runsDirOf } from './runs-store.js';
 import type {
   CodexEffort, ConfigPayload, MonitorConfig, MonitorTarget, ProviderCatalogEntry, ProviderModelOption,
+  WorkbuddyEffort, WorkbuddyModelOption,
 } from './types.js';
 
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 const EFFORTS = new Set<unknown>(['low', 'medium', 'high', 'xhigh'] satisfies CodexEffort[]);
+const WORKBUDDY_EFFORTS = new Set<unknown>([
+  'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
+] satisfies WorkbuddyEffort[]);
 const MAX_CONFIG_BYTES = 32768;
 const MAX_CLIENT_SUGGESTION_BYTES = 1024 * 1024;
 const MAX_META_SUGGESTION_BYTES = 256 * 1024;
 const MAX_HISTORY_SCAN_FILES = 200;
 
 export function getDefaultConfig(target: MonitorTarget): MonitorConfig {
-  return target === 'codex'
-    ? { workModel: 'gpt-6.2-sol', reviewModel: 'gpt-6.2-astra', effort: 'high' }
-    : { workModel: 'deepseek-v4.1-flash', reviewModel: 'deepseek-v4-pro', provider: '', workProvider: '', reviewProvider: '' };
+  if (target === 'codex') {
+    return { workModel: 'gpt-6.2-sol', reviewModel: 'gpt-6.2-astra', effort: 'high' };
+  }
+  if (target === 'workbuddy') {
+    return { workModel: 'hy4flash-free', reviewModel: 'hy4flash-free', effort: 'high' };
+  }
+  return { workModel: 'deepseek-v4.1-flash', reviewModel: 'deepseek-v4-pro', provider: '', workProvider: '', reviewProvider: '' };
 }
 
 function isSafeName(value: unknown): value is string {
@@ -65,6 +73,12 @@ export function validateAndNormalizeConfig(target: MonitorTarget, input: unknown
   if (target === 'codex') {
     if (!isEffort(raw.effort)) throw new Error('推理强度必须为 low、medium、high 或 xhigh。');
     return { workModel, reviewModel, effort: raw.effort };
+  }
+  if (target === 'workbuddy') {
+    if (!WORKBUDDY_EFFORTS.has(raw.effort)) {
+      throw new Error('推理强度必须为 minimal、low、medium、high、xhigh 或 max。');
+    }
+    return { workModel, reviewModel, effort: raw.effort as WorkbuddyEffort };
   }
 
   const provider = raw.provider === undefined ? '' : raw.provider;
@@ -132,8 +146,15 @@ export function loadConfig(target: MonitorTarget, baseDir = defaultBaseDir(targe
   const raw = readJsonFields(join(directory, 'config.json'), MAX_CONFIG_BYTES);
   const workModel = isSafeName(raw.workModel) ? raw.workModel : defaults.workModel;
   const reviewModel = isSafeName(raw.reviewModel) ? raw.reviewModel : defaults.reviewModel;
-  if ('effort' in defaults) {
+  if (target === 'codex') {
     return { workModel, reviewModel, effort: isEffort(raw.effort) ? raw.effort : defaults.effort };
+  }
+  if (target === 'workbuddy') {
+    return {
+      workModel,
+      reviewModel,
+      effort: WORKBUDDY_EFFORTS.has(raw.effort) ? raw.effort as WorkbuddyEffort : defaults.effort,
+    };
   }
   const provider = isProvider(raw.provider) ? raw.provider : defaults.provider;
   const workProvider = raw.workProvider === undefined ? provider : raw.workProvider;
@@ -195,7 +216,24 @@ function isInsideDir(candidatePath: string, rootDir: string): boolean {
   return false;
 }
 
-function protectedNativeDirs(clientHomeDir?: string): string[] {
+function normalizeForCompare(p: string): string {
+  return process.platform === 'darwin' || process.platform === 'win32' ? p.toLowerCase() : p;
+}
+
+function isSameDir(candidate: string, protectedRoot: string): boolean {
+  const realCand = canonicalizePath(candidate);
+  const realRoot = canonicalizePath(protectedRoot);
+  if (normalizeForCompare(realCand) === normalizeForCompare(realRoot)) return true;
+  try {
+    const a = lstatSync(realCand);
+    const b = lstatSync(realRoot);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+function protectedNativeDirs(clientHomeDir?: string): { subtrees: string[]; exactOnly: string[] } {
   const home = homedir();
   const raw = [
     join(home, '.gemini', 'antigravity'),
@@ -204,18 +242,38 @@ function protectedNativeDirs(clientHomeDir?: string): string[] {
     process.env.CODEX_HOME,
     join(home, '.dsh'),
     process.env.DSH_HOME,
+    join(home, '.codebuddy'),
+    process.env.CODEBUDDY_HOME,
+    join(home, '.workbuddy'),
+    join(home, '.workbuddy-ai'),
     clientHomeDir,
   ];
-  const unique = new Set<string>();
+  const homePath = canonicalizePath(home);
+  const subtrees = new Set<string>();
+  const exactOnly = new Set<string>();
   for (const dir of raw) {
-    if (typeof dir === 'string' && dir.length > 0) unique.add(canonicalizePath(dir));
+    if (typeof dir !== 'string' || dir.length === 0) continue;
+    const canon = canonicalizePath(dir);
+    // If an env var or clientHomeDir explicitly points at $HOME or filesystem root,
+    // reject exact overlap without blocking normal subdirectories like ~/.ask-workbuddy.
+    if (normalizeForCompare(canon) === normalizeForCompare(homePath) || canon === dirname(canon)) {
+      exactOnly.add(canon);
+    } else {
+      subtrees.add(canon);
+    }
   }
-  return [...unique];
+  return { subtrees: [...subtrees], exactOnly: [...exactOnly] };
 }
 
 function assertNotProtectedDir(directory: string, clientHomeDir?: string): void {
-  for (const root of protectedNativeDirs(clientHomeDir)) {
+  const { subtrees, exactOnly } = protectedNativeDirs(clientHomeDir);
+  for (const root of subtrees) {
     if (isInsideDir(directory, root)) {
+      throw new Error('拒绝写入或修改受保护的原生配置目录。');
+    }
+  }
+  for (const root of exactOnly) {
+    if (isSameDir(directory, root)) {
       throw new Error('拒绝写入或修改受保护的原生配置目录。');
     }
   }
@@ -299,6 +357,91 @@ function addCatalogModels(models: Set<string>, path: string, limit?: number): vo
     const { slug, id } = fields(entry);
     addSuggestion(models, isSafeName(slug) ? slug : id);
   }
+}
+
+const WORKBUDDY_FALLBACK_MODELS: WorkbuddyModelOption[] = [
+  { id: 'hy4flash-free', name: 'Hy4 flash', credits: 'x0.00 credits' },
+  { id: 'hy4std', name: 'Hy4 std' },
+  { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },
+  { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' },
+  { id: 'glm-5.3-flash', name: 'GLM 5.3 Flash' },
+  { id: 'glm-5.4', name: 'GLM 5.4' },
+  { id: 'kimi-k3.1-pro', name: 'Kimi K3.1 Pro' },
+  { id: 'minimax-m4', name: 'MiniMax M4' },
+];
+
+const WORKBUDDY_SENSITIVE_FILE = /token|auth|secret|cookie|cred|key/i;
+
+function readWorkbuddyModels(clientHomeDir: string): WorkbuddyModelOption[] {
+  const root = join(clientHomeDir, 'local_storage');
+  let files: string[];
+  try {
+    if (!lstatSync(root).isDirectory()) return [];
+    files = readdirSync(root).filter((file) => (
+      /^entry_.*\.info$/i.test(file) && !WORKBUDDY_SENSITIVE_FILE.test(file)
+    )).sort();
+  } catch {
+    return [];
+  }
+
+  const result: WorkbuddyModelOption[] = [];
+  const seen = new Set<string>();
+  for (const file of files) {
+    const path = join(root, file);
+    const text = readRegularFile(path, MAX_CLIENT_SUGGESTION_BYTES);
+    if (!text) continue;
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      continue;
+    }
+
+    const found: WorkbuddyModelOption[] = [];
+    const pushModels = (modelArray: unknown): void => {
+      if (!Array.isArray(modelArray)) return;
+      for (const rawModel of modelArray) {
+        const model = fields(rawModel);
+        if (!isSafeName(model.id)) continue;
+        // Image/video generation models have no credits/vendor and are not chat models.
+        if (model.credits === undefined && model.vendor === undefined) continue;
+        const option: WorkbuddyModelOption = {
+          id: model.id,
+          name: typeof model.name === 'string' && model.name.trim()
+            ? model.name.trim().slice(0, 120)
+            : model.id,
+        };
+        if (typeof model.credits === 'string') option.credits = model.credits;
+        found.push(option);
+        if (found.length >= 200) return;
+      }
+    };
+    const visit = (node: unknown, depth: number): void => {
+      if (depth > 12 || found.length >= 200) return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item, depth + 1);
+        return;
+      }
+      if (!node || typeof node !== 'object') return;
+      const record = fields(node);
+      if (Array.isArray(record.data)) {
+        for (const dataEntry of record.data) {
+          pushModels(fields(dataEntry).models);
+        }
+      } else if (record.data && typeof record.data === 'object') {
+        pushModels(fields(record.data).models);
+      }
+      for (const value of Object.values(record)) visit(value, depth + 1);
+    };
+    visit(data, 0);
+
+    for (const option of found) {
+      if (seen.has(option.id)) continue;
+      seen.add(option.id);
+      result.push(option);
+    }
+  }
+  return result;
 }
 
 function* yamlEntries(lines: string[], indent = lines[0]?.search(/[^ ]/) ?? 0) {
@@ -464,14 +607,17 @@ export function discoverSuggestions(
   baseDir: string,
   clientHomeDir = target === 'codex'
     ? process.env.CODEX_HOME || join(homedir(), '.codex')
-    : process.env.DSH_HOME || join(homedir(), '.dsh'),
-): Pick<ConfigPayload, 'suggestedModels' | 'suggestedProviders' | 'providerCatalog' | 'desktopDefault'> {
+    : target === 'workbuddy'
+      ? process.env.CODEBUDDY_HOME || join(homedir(), '.codebuddy')
+      : process.env.DSH_HOME || join(homedir(), '.dsh'),
+): Pick<ConfigPayload, 'suggestedModels' | 'suggestedProviders' | 'providerCatalog' | 'desktopDefault' | 'workbuddyModels'> {
   const models = new Set(target === 'codex'
     ? ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.2-sol-sale', 'gpt-6.2-astra-sale']
-    : ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'deepseek-flash']);
+    : target === 'workbuddy' ? [] : ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'deepseek-flash']);
   const catalog = new Map<string, ProviderCatalogEntry>();
   const disabledProviders = new Set<string>();
   let desktopDefault: ConfigPayload['desktopDefault'];
+  let workbuddyModels: WorkbuddyModelOption[] | undefined;
 
   if (target === 'codex') {
     addCatalogModels(models, join(clientHomeDir, 'cc-switch-model-catalog.json'));
@@ -480,6 +626,10 @@ export function discoverSuggestions(
     for (const match of toml.matchAll(/^[ \t]*model[ \t]*=[ \t]*"([^"\r\n]*)"[ \t]*(?:#[^\r\n]*)?\r?$/gm)) {
       addSuggestion(models, match[1]);
     }
+  } else if (target === 'workbuddy') {
+    workbuddyModels = readWorkbuddyModels(clientHomeDir);
+    if (workbuddyModels.length === 0) workbuddyModels = [...WORKBUDDY_FALLBACK_MODELS];
+    for (const model of workbuddyModels) models.add(model.id);
   } else {
     const patch = readRegularFile(join(clientHomeDir, 'profiles', 'desktop', 'cordis.patch.yml'), MAX_CLIENT_SUGGESTION_BYTES) ?? '';
     desktopDefault = readDshDesktopCatalog(patch, catalog, disabledProviders);
@@ -503,6 +653,14 @@ export function discoverSuggestions(
     for (const model of provider.models) models.add(model.id);
   }
   for (const model of historyModels) models.add(model);
+  if (target === 'workbuddy') {
+    for (const model of historyModels) {
+      if (!workbuddyModels!.some((entry) => entry.id === model)) {
+        workbuddyModels!.push({ id: model, name: model });
+      }
+    }
+    return { suggestedModels: [...models], workbuddyModels };
+  }
   if (target === 'codex') return { suggestedModels: [...models] };
   return {
     suggestedModels: [...models],

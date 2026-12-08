@@ -37760,10 +37760,11 @@ function mergeSyncedCodexPricing(currentPricing, fetchedRules) {
 }
 
 // src/server/external-tools.ts
-function resolveExternalToolDirs(codexDir, dshDir) {
+function resolveExternalToolDirs(codexDir, dshDir, workbuddyDir) {
   return {
     codexDir: codexDir ?? (process.env.AGY_ASK_CODEX_DIR || join2(homedir(), ".ask-codex")),
-    dshDir: dshDir ?? (process.env.AGY_ASK_DSH_DIR || join2(homedir(), ".ask-dsh"))
+    dshDir: dshDir ?? (process.env.AGY_ASK_DSH_DIR || join2(homedir(), ".ask-dsh")),
+    workbuddyDir: workbuddyDir ?? (process.env.AGY_ASK_WORKBUDDY_DIR || join2(homedir(), ".ask-workbuddy"))
   };
 }
 function asRecord(value) {
@@ -37794,8 +37795,66 @@ function parseObject(text) {
     return null;
   }
 }
+function toNonNegNumber(value) {
+  const number4 = typeof value === "string" && value.trim() ? Number(value) : value;
+  return typeof number4 === "number" && Number.isFinite(number4) && number4 > 0 ? Math.min(Number.MAX_VALUE, number4) : 0;
+}
+function round4(value) {
+  return Number(value.toFixed(4));
+}
+function workbuddyUsageFrom(source) {
+  const inputTokens = toNonNegInt(source.inputTokens);
+  const cacheReadTokens = toNonNegInt(source.cacheReadTokens);
+  const cacheWriteTokens = toNonNegInt(source.cacheWriteTokens);
+  const outputTokens = toNonNegInt(source.outputTokens);
+  return {
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    totalTokens: inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens
+  };
+}
+function sessionCostSnapshot(event) {
+  return asRecord(asRecord(event._meta)?.["codebuddy.ai/sessionCost"]) ?? void 0;
+}
 function parseUsage(text, tool) {
   const totals = emptyUsage();
+  let credits;
+  if (tool === "workbuddy") {
+    const events = text.split("\n").filter((line) => line.trim()).map(parseObject).filter((event) => event !== null);
+    const result = [...events].reverse().find((event) => event.type === "result");
+    const lastUpdate = [...events].reverse().find(
+      (event) => event.type === "system" && event.subtype === "usage_update" || event.type === "usage_update"
+    );
+    const chosen = result ?? lastUpdate;
+    if (!chosen) return { usage: totals };
+    const sessionCost = sessionCostSnapshot(chosen) ?? (lastUpdate && lastUpdate !== chosen ? sessionCostSnapshot(lastUpdate) : void 0);
+    if (sessionCost) {
+      const totalObj = asRecord(sessionCost.total);
+      const nestedUsage = asRecord(totalObj?.usage) ?? totalObj;
+      if (nestedUsage) Object.assign(totals, workbuddyUsageFrom(nestedUsage));
+      if (totalObj?.hasCredits !== false) {
+        const rawCredits = totalObj?.credits ?? sessionCost.totalCredits ?? sessionCost.credits;
+        if (rawCredits !== void 0 && rawCredits !== null) {
+          credits = round4(toNonNegNumber(rawCredits));
+        }
+      }
+    } else if (result) {
+      const usage = asRecord(result.usage);
+      if (usage) {
+        const rawInput = toNonNegInt(usage.input_tokens);
+        const cacheReadTokens = toNonNegInt(usage.cache_read_input_tokens);
+        Object.assign(totals, workbuddyUsageFrom({
+          inputTokens: rawInput >= cacheReadTokens ? rawInput - cacheReadTokens : rawInput,
+          outputTokens: usage.output_tokens,
+          cacheReadTokens,
+          cacheWriteTokens: usage.cache_creation_input_tokens
+        }));
+      }
+    }
+    return { usage: totals, credits };
+  }
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     const event = parseObject(line);
@@ -37825,7 +37884,7 @@ function parseUsage(text, tool) {
       });
     }
   }
-  return totals;
+  return { usage: totals };
 }
 function readCachedFile(path, cache, parse3) {
   try {
@@ -37923,6 +37982,7 @@ function createRunScanner(dir, tool) {
           fallbackDshUsage = readCachedFile(logPath, legacyDshCache, parseEvents)?.value;
         }
       }
+      const parsedEvents = events?.value ?? fallbackDshUsage;
       runs.push({
         runId: typeof runId === "string" && runId.trim() ? runId : fileId,
         tool,
@@ -37931,7 +37991,8 @@ function createRunScanner(dir, tool) {
         mode: typeof mode === "string" ? mode : "",
         model: typeof model === "string" ? model.trim() : "",
         status: typeof status === "string" ? status : "completed",
-        usage: events?.value ?? fallbackDshUsage ?? emptyUsage(),
+        usage: parsedEvents?.usage ?? emptyUsage(),
+        ...tool === "workbuddy" && parsedEvents?.credits !== void 0 ? { credits: parsedEvents.credits } : {},
         promptPreview: typeof prompt === "string" ? prompt.replace(/\s+/g, " ").trim().slice(0, 160) : "",
         unpricedLegacy: false,
         logPath: canonicalLogPath,
@@ -37944,7 +38005,7 @@ function createRunScanner(dir, tool) {
     const legacyPaths = /* @__PURE__ */ new Set();
     let rootEntries = [];
     try {
-      rootEntries = readdirSync(dir);
+      rootEntries = tool === "workbuddy" ? [] : readdirSync(dir);
     } catch {
       legacyCodexCache.clear();
       legacyDshCache.clear();
@@ -37958,7 +38019,7 @@ function createRunScanner(dir, tool) {
       const codex = tool === "codex" ? readCachedFile(logFile, legacyCodexCache, parseLegacyCodexLog) : void 0;
       const dsh = tool === "dsh" ? readCachedFile(logFile, legacyDshCache, parseEvents) : void 0;
       const file2 = codex ?? dsh;
-      const usage = codex?.value.usage ?? dsh?.value;
+      const usage = codex?.value.usage ?? dsh?.value.usage;
       if (!file2 || !usage?.totalTokens) continue;
       const timestamp = codex?.value.timestamp ?? parseFilenameTimestamp(entry) ?? file2.mtimeMs;
       runs.push({
@@ -37982,7 +38043,9 @@ function createRunScanner(dir, tool) {
 }
 function priceRun(run, pricing) {
   const { tool, model, usage, unpricedLegacy } = run;
-  if (tool === "dsh" || unpricedLegacy) return { ...run, estimatedCostUsd: 0, cacheSavingsUsd: 0 };
+  if (tool === "dsh" || tool === "workbuddy" || unpricedLegacy) {
+    return { ...run, estimatedCostUsd: 0, cacheSavingsUsd: 0 };
+  }
   const rule = matchCodexPricingRule(model, pricing);
   const cost = dollars(usage.inputTokens, rule.inputPer1M) + dollars(usage.cacheReadTokens, rule.cacheReadPer1M) + dollars(usage.cacheWriteTokens, rule.cacheWritePer1M) + dollars(usage.outputTokens, rule.outputPer1M);
   const cacheSavingsUsd = dollars(usage.cacheReadTokens, Math.max(0, rule.inputPer1M - rule.cacheReadPer1M));
@@ -37996,13 +38059,14 @@ function emptyToolStats() {
     cacheSavingsUsd: 0,
     models: [],
     unpricedLegacyRuns: 0,
-    unpricedLegacyTokens: 0
+    unpricedLegacyTokens: 0,
+    totalCredits: 0
   };
 }
 function summarizeRuns(runs) {
-  const stats = { codex: emptyToolStats(), dsh: emptyToolStats() };
-  const models = { codex: /* @__PURE__ */ new Set(), dsh: /* @__PURE__ */ new Set() };
-  for (const { tool, model, usage, unpricedLegacy, estimatedCostUsd, cacheSavingsUsd } of runs) {
+  const stats = { codex: emptyToolStats(), dsh: emptyToolStats(), workbuddy: emptyToolStats() };
+  const models = { codex: /* @__PURE__ */ new Set(), dsh: /* @__PURE__ */ new Set(), workbuddy: /* @__PURE__ */ new Set() };
+  for (const { tool, model, usage, credits, unpricedLegacy, estimatedCostUsd, cacheSavingsUsd } of runs) {
     const totals = stats[tool];
     totals.runCount++;
     addUsage(totals, usage);
@@ -38011,19 +38075,27 @@ function summarizeRuns(runs) {
       totals.unpricedLegacyRuns++;
       totals.unpricedLegacyTokens += usage.totalTokens;
     }
+    if (tool === "workbuddy") {
+      totals.totalCredits = round4((totals.totalCredits ?? 0) + (credits ?? 0));
+    }
     totals.estimatedCostUsd = Math.min(Number.MAX_VALUE, totals.estimatedCostUsd + estimatedCostUsd);
     totals.cacheSavingsUsd = Math.min(Number.MAX_VALUE, totals.cacheSavingsUsd + cacheSavingsUsd);
   }
   stats.codex.models = [...models.codex].sort();
   stats.dsh.models = [...models.dsh].sort();
-  return { ...stats, totalEstimatedCostUsd: stats.codex.estimatedCostUsd + stats.dsh.estimatedCostUsd };
+  stats.workbuddy.models = [...models.workbuddy].sort();
+  return {
+    ...stats,
+    totalEstimatedCostUsd: stats.codex.estimatedCostUsd + stats.dsh.estimatedCostUsd + stats.workbuddy.estimatedCostUsd
+  };
 }
-function createExternalToolReader(codexDir, dshDir) {
-  const dirs = resolveExternalToolDirs(codexDir, dshDir);
+function createExternalToolReader(codexDir, dshDir, workbuddyDir) {
+  const dirs = resolveExternalToolDirs(codexDir, dshDir, workbuddyDir);
   const readCodex = createRunScanner(dirs.codexDir, "codex");
   const readDsh = createRunScanner(dirs.dshDir, "dsh");
+  const readWorkbuddy = createRunScanner(dirs.workbuddyDir, "workbuddy");
   return (pricing) => {
-    const runs = [...readCodex(), ...readDsh()].map((run) => priceRun(run, pricing));
+    const runs = [...readCodex(), ...readDsh(), ...readWorkbuddy()].map((run) => priceRun(run, pricing));
     return {
       summarizeRange: (start, end) => summarizeRuns(runs.filter(({ timestamp }) => timestamp >= start && timestamp <= end)),
       summarizeSession(match) {
@@ -38033,8 +38105,8 @@ function createExternalToolReader(codexDir, dshDir) {
           const attribution = match(run);
           if (!attribution) continue;
           matched.push(run);
-          const { usage, logPath, agyConversationId, agyRootConversationId, ...item } = run;
-          items.push({ ...item, ...usage, ...attribution });
+          const { usage, logPath, agyConversationId, agyRootConversationId, credits, ...item } = run;
+          items.push({ ...item, ...usage, ...credits !== void 0 ? { credits } : {}, ...attribution });
         }
         items.sort((a, b) => b.timestamp - a.timestamp || (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
         return { ...summarizeRuns(matched), runs: items };
@@ -38129,7 +38201,7 @@ function userTitle(content) {
 function parseTranscript(text) {
   const transcript = { title: "", turns: [], compactions: [], errors: [], externalLogPaths: [] };
   const externalLogPaths = /* @__PURE__ */ new Set();
-  const logDeclaration = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"`<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
+  const logDeclaration = /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek|WorkBuddy)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"`<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
   let previousTime = MISSING_TIME;
   let sawUserInput = false;
   let precededByError = false;
@@ -38647,9 +38719,9 @@ function buildOverview(sessions, childrenByParent, range, now, settings, summari
     externalCosts: range === "all" ? summarizeExternal(-Infinity, Infinity) : summarizeExternal(cutoff, until)
   };
 }
-function createDataEngine({ antigravityDir, dataDir, codexDir, dshDir }) {
+function createDataEngine({ antigravityDir, dataDir, codexDir, dshDir, workbuddyDir }) {
   const cache = /* @__PURE__ */ new Map();
-  const readExternal = createExternalToolReader(codexDir, dshDir);
+  const readExternal = createExternalToolReader(codexDir, dshDir, workbuddyDir);
   function scanTranscripts() {
     const files = /* @__PURE__ */ new Map();
     const brain = join3(antigravityDir, "brain");
@@ -38959,6 +39031,9 @@ function fitPayloadUnderLimit(payload, maxBytes = 82e4) {
     shorten(external.dsh.models, (models) => {
       external.dsh.models = models;
     }, false);
+    shorten(external.workbuddy.models, (models) => {
+      external.workbuddy.models = models;
+    }, false);
   }
   if (!fits(fitted)) throw new RangeError("Context Monitor response exceeds the payload byte limit");
   return fitted;
@@ -39008,7 +39083,11 @@ var DEFAULT_DATA_DIR = join4(homedir2(), ".config", "agy-context-monitor");
 var DEFAULT_PROTECTED_DIRS = [
   join4(homedir2(), ".gemini", "antigravity"),
   join4(homedir2(), ".ask-codex"),
-  join4(homedir2(), ".ask-dsh")
+  join4(homedir2(), ".ask-dsh"),
+  join4(homedir2(), ".ask-workbuddy"),
+  join4(homedir2(), ".codebuddy"),
+  join4(homedir2(), ".workbuddy"),
+  join4(homedir2(), ".workbuddy-ai")
 ];
 function resolveSafeDataDir(requestedDataDir, antigravityDir, ...externalDirs) {
   const candidate = requestedDataDir?.trim() || DEFAULT_DATA_DIR;
@@ -39020,11 +39099,17 @@ function createContextMonitorServer({
   dataDir,
   codexDir,
   dshDir,
+  workbuddyDir,
   fetchImpl,
   loadHtml
 }) {
-  const externalDirs = resolveExternalToolDirs(codexDir, dshDir);
-  const protectedDirs = [.../* @__PURE__ */ new Set([...DEFAULT_PROTECTED_DIRS, externalDirs.codexDir, externalDirs.dshDir])];
+  const externalDirs = resolveExternalToolDirs(codexDir, dshDir, workbuddyDir);
+  const protectedDirs = [.../* @__PURE__ */ new Set([
+    ...DEFAULT_PROTECTED_DIRS,
+    externalDirs.codexDir,
+    externalDirs.dshDir,
+    externalDirs.workbuddyDir
+  ])];
   const safeDataDir = resolveSafeDataDir(dataDir, antigravityDir, ...protectedDirs);
   const server = new McpServer({ name: "agy-context-monitor", version: "1.0.0" });
   const engine = createDataEngine({ antigravityDir, dataDir: safeDataDir, ...externalDirs });
@@ -39144,13 +39229,24 @@ async function main() {
       "data-dir": { type: "string" },
       "antigravity-dir": { type: "string" },
       "codex-dir": { type: "string" },
-      "dsh-dir": { type: "string" }
+      "dsh-dir": { type: "string" },
+      "workbuddy-dir": { type: "string" }
     }
   });
   const defaultAntigravityDir = join4(homedir2(), ".gemini", "antigravity");
   const antigravityDir = values["antigravity-dir"] || process.env.AGY_DATA_DIR || defaultAntigravityDir;
-  const externalDirs = resolveExternalToolDirs(values["codex-dir"], values["dsh-dir"]);
-  const allProtected = [antigravityDir, ...DEFAULT_PROTECTED_DIRS, externalDirs.codexDir, externalDirs.dshDir];
+  const externalDirs = resolveExternalToolDirs(
+    values["codex-dir"],
+    values["dsh-dir"],
+    values["workbuddy-dir"] || process.env.AGY_ASK_WORKBUDDY_DIR
+  );
+  const allProtected = [
+    antigravityDir,
+    ...DEFAULT_PROTECTED_DIRS,
+    externalDirs.codexDir,
+    externalDirs.dshDir,
+    externalDirs.workbuddyDir
+  ];
   const requestedDataDir = values["data-dir"] || process.env.AGY_CONTEXT_MONITOR_DATA_DIR || DEFAULT_DATA_DIR;
   const dataDir = allProtected.some((dir) => isInsideDirectory(requestedDataDir, dir)) ? DEFAULT_DATA_DIR : resolve2(requestedDataDir);
   const here = dirname2(fileURLToPath(import.meta.url));
@@ -39160,6 +39256,7 @@ async function main() {
     dataDir,
     codexDir: values["codex-dir"],
     dshDir: values["dsh-dir"],
+    workbuddyDir: externalDirs.workbuddyDir,
     loadHtml: () => readFileSync4(htmlPath, "utf8")
   });
   await server.connect(new StdioServerTransport());

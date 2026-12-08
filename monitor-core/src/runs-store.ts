@@ -35,9 +35,13 @@ import {
 const SAFE_ID = /^[A-Za-z0-9._-]+$/;
 
 export function defaultBaseDir(target: MonitorTarget): string {
-  return target === 'dsh'
-    ? process.env.ASK_DSH_HOME || join(homedir(), '.ask-dsh')
-    : process.env.ASK_CODEX_HOME || join(homedir(), '.ask-codex');
+  if (target === 'dsh') {
+    return process.env.ASK_DSH_HOME || join(homedir(), '.ask-dsh');
+  }
+  if (target === 'workbuddy') {
+    return process.env.ASK_WORKBUDDY_HOME || join(homedir(), '.ask-workbuddy');
+  }
+  return process.env.ASK_CODEX_HOME || join(homedir(), '.ask-codex');
 }
 
 export function runsDirOf(baseDir: string): string {
@@ -105,7 +109,7 @@ function buildSummary(
     pid: meta.pid,
     mode: meta.mode || 'work',
     workdir: parsed.workdir || meta.workdir || '',
-    provider: meta.provider || (target === 'dsh' ? 'deepseek' : 'codex'),
+    provider: meta.provider || (target === 'dsh' ? 'deepseek' : target === 'workbuddy' ? 'workbuddy' : 'codex'),
     model: meta.model || 'default',
     sessionId: parsed.sessionId || meta.sessionId || '',
     status,
@@ -319,20 +323,21 @@ function extractExeBaseName(raw: string): string {
   return base.replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
 }
 
-function firstCommandToken(fullCmd: string): string {
-  const trimmed = fullCmd.trim();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('"')) {
-    const end = trimmed.indexOf('"', 1);
-    return end > 1 ? trimmed.slice(1, end) : trimmed.slice(1);
+function tokenizeCommandLine(fullCmd: string): string[] {
+  const tokens: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(fullCmd)) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3] ?? '');
   }
-  return trimmed.split(/\s+/)[0] || '';
+  return tokens;
 }
 
-function matchesTargetExecutable(comm: string, fullCmd: string, target: MonitorTarget): boolean {
+export function matchesTargetExecutable(comm: string, fullCmd: string, target: MonitorTarget): boolean {
   if (!fullCmd || fullCmd.includes('mcp-server.mjs')) return false;
+  const argv = tokenizeCommandLine(fullCmd);
   const binName = extractExeBaseName(comm);
-  const argv0Name = extractExeBaseName(firstCommandToken(fullCmd));
+  const argv0Name = extractExeBaseName(argv[0] || '');
   const normalizedCmd = fullCmd.replace(/\\/g, '/').toLowerCase();
   if (target === 'dsh') {
     return (
@@ -343,6 +348,36 @@ function matchesTargetExecutable(comm: string, fullCmd: string, target: MonitorT
       normalizedCmd.includes('/cli/bin/dsh') ||
       normalizedCmd.includes('dsh-desktop-host/lib/cli.js') ||
       normalizedCmd.includes('/scripts/ask-dsh.mjs')
+    );
+  }
+  if (target === 'workbuddy') {
+    if (
+      binName === 'codebuddy' ||
+      binName === 'ask-workbuddy' ||
+      argv0Name === 'codebuddy' ||
+      argv0Name === 'ask-workbuddy'
+    ) {
+      return true;
+    }
+    const isNode = binName === 'node' || argv0Name === 'node';
+    if (!isNode) return false;
+    let scriptArg = '';
+    for (let i = 1; i < argv.length; i++) {
+      const tok = argv[i];
+      if (!tok) continue;
+      // Only allow self-contained V8/Node flags that never consume a following argv token
+      // (e.g. codebuddy-lowmem's `--optimize-for-size --max-semi-space-size=2`).
+      if (tok === '--optimize-for-size' || /^--[A-Za-z0-9-]+=/.test(tok)) continue;
+      if (tok.startsWith('-')) return false;
+      scriptArg = tok;
+      break;
+    }
+    const scriptName = extractExeBaseName(scriptArg);
+    return (
+      scriptName === 'codebuddy' ||
+      scriptName === 'codebuddy-lowmem' ||
+      scriptName === 'codebuddy-lite-wb.mjs' ||
+      scriptName === 'ask-workbuddy.mjs'
     );
   }
   return (
@@ -396,7 +431,6 @@ function getProcessInfo(pid: number): Promise<{ comm: string; command: string; s
       }
     });
   }
-
   return new Promise((resolve) => {
     try {
       execFile('ps', ['-p', String(pid), '-o', 'lstart='], { timeout: 2000 }, (lErr, lOut) => {

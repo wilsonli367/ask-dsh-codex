@@ -122,7 +122,7 @@ mkdirSync(PLUGINS_DIR, { recursive: true });
 mkdirSync(SKILLS_DIR, { recursive: true });
 mkdirSync(BIN_DIR, { recursive: true });
 
-for (const pluginName of ['ask-dsh', 'ask-codex', 'agy-context-monitor']) {
+for (const pluginName of ['ask-dsh', 'ask-codex', 'ask-workbuddy', 'agy-context-monitor']) {
   syncDirInPlace(join(ROOT, 'plugins', pluginName), join(PLUGINS_DIR, pluginName));
 }
 syncDirInPlace(join(ROOT, 'skills', 'gpt-prompt-architect'), join(SKILLS_DIR, 'gpt-prompt-architect'));
@@ -131,6 +131,8 @@ const dshScript = resolve(PLUGINS_DIR, 'ask-dsh', 'skills', 'ask-dsh', 'scripts'
 const dshMjs = `${dshScript}.mjs`;
 const codexScript = resolve(PLUGINS_DIR, 'ask-codex', 'skills', 'ask-codex', 'scripts', 'ask-codex');
 const codexMjs = `${codexScript}.mjs`;
+const wbScript = resolve(PLUGINS_DIR, 'ask-workbuddy', 'skills', 'ask-workbuddy', 'scripts', 'ask-workbuddy');
+const wbMjs = `${wbScript}.mjs`;
 
 for (const file of [
   dshScript,
@@ -139,6 +141,9 @@ for (const file of [
   codexScript,
   codexMjs,
   join(PLUGINS_DIR, 'ask-codex', 'dist', 'mcp-server.mjs'),
+  wbScript,
+  wbMjs,
+  join(PLUGINS_DIR, 'ask-workbuddy', 'dist', 'mcp-server.mjs'),
   join(PLUGINS_DIR, 'agy-context-monitor', 'dist', 'mcp-server.mjs'),
 ]) {
   safeChmod(file, 0o755);
@@ -147,9 +152,11 @@ for (const file of [
 if (IS_WIN) {
   writeWindowsShim(BIN_DIR, 'ask-dsh', dshMjs);
   writeWindowsShim(BIN_DIR, 'ask-codex', codexMjs);
+  writeWindowsShim(BIN_DIR, 'ask-workbuddy', wbMjs);
 } else {
   writePosixLink(BIN_DIR, 'ask-dsh', dshScript);
   writePosixLink(BIN_DIR, 'ask-codex', codexScript);
+  writePosixLink(BIN_DIR, 'ask-workbuddy', wbScript);
 }
 
 const geminiMd = join(GEMINI_DIR, 'GEMINI.md');
@@ -171,14 +178,15 @@ if (WITH_RULES) {
 }
 
 console.log('安装完成：');
-console.log(`  - 插件: ${join(PLUGINS_DIR, 'ask-dsh')} , ${join(PLUGINS_DIR, 'ask-codex')} , ${join(PLUGINS_DIR, 'agy-context-monitor')}`);
+console.log(`  - 插件: ${join(PLUGINS_DIR, 'ask-dsh')} , ${join(PLUGINS_DIR, 'ask-codex')} , ${join(PLUGINS_DIR, 'ask-workbuddy')} , ${join(PLUGINS_DIR, 'agy-context-monitor')}`);
 console.log(`  - 技能: ${join(SKILLS_DIR, 'gpt-prompt-architect')}`);
 if (IS_WIN) {
-  console.log(`  - 命令: ${join(BIN_DIR, 'ask-dsh.cmd')} , ${join(BIN_DIR, 'ask-codex.cmd')}`);
+  console.log(`  - 命令: ${join(BIN_DIR, 'ask-dsh.cmd')} , ${join(BIN_DIR, 'ask-codex.cmd')} , ${join(BIN_DIR, 'ask-workbuddy.cmd')}`);
 } else {
-  console.log(`  - 命令: ${join(BIN_DIR, 'ask-dsh')} , ${join(BIN_DIR, 'ask-codex')}`);
+  console.log(`  - 命令: ${join(BIN_DIR, 'ask-dsh')} , ${join(BIN_DIR, 'ask-codex')} , ${join(BIN_DIR, 'ask-workbuddy')}`);
 }
 console.log();
-console.log('下一步请在终端分别自检（确保已登录对应桌面版或配置 API Key）：');
+console.log('下一步请在终端分别自检（确保已登录对应客户端 / CLI 或配置 API Key）：');
 console.log('  ask-dsh --check');
 console.log('  ask-codex --check');
+console.log('  ask-workbuddy --check');

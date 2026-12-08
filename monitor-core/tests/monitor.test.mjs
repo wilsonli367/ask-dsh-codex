@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -13,24 +13,16 @@ import { defaultAntigravityDir } from '../src/agy-windows.ts';
 import { discoverSuggestions, getConfigPayload, loadConfig, resetConfig, saveConfig } from '../src/config-store.ts';
 import { collectWorkdirDiff } from '../src/git-diff.ts';
 import { fitPayloadUnderLimit } from '../src/payload-limit.ts';
-import { parseCodexEvents, parseDshEvents } from '../src/parsers.ts';
-import { abortRun, getMonitorSnapshot, getRunDetail, listRuns } from '../src/runs-store.ts';
+import { getTargetConfig } from '../src/mcp-server-target.ts';
+import { parseCodexEvents, parseDshEvents, parseEventsByTarget, parseWorkbuddyEvents } from '../src/parsers.ts';
+import { abortRun, defaultBaseDir, getMonitorSnapshot, getRunDetail, listRuns, matchesTargetExecutable } from '../src/runs-store.ts';
 import { ALL_WINDOWS_ID } from '../src/types.ts';
 
 const STARTED_AT = Date.parse('2026-12-07T12:00:00Z');
 
-const openTestDbs = new WeakMap();
-
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'ask-mon-test-'));
-  const dbs = [];
-  openTestDbs.set(t, dbs);
-  t.after(() => {
-    for (const db of dbs) {
-      try { db.close(); } catch {}
-    }
-    rmSync(root, { recursive: true, force: true });
-  });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const baseDir = join(root, 'codex');
   const antigravityDir = join(root, 'agy');
   mkdirSync(join(baseDir, 'runs'), { recursive: true });
@@ -54,9 +46,7 @@ function writeTranscript(antigravityDir, id, ...steps) {
 
 function createConversationDb(t, antigravityDir, { wal = false } = {}) {
   const db = new DatabaseSync(join(antigravityDir, 'conversation_summaries.db'));
-  const dbs = openTestDbs.get(t);
-  if (dbs) dbs.push(db);
-  else t.after(() => db.close());
+  t.after(() => db.close());
   if (wal) db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
   db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, not_fully_idle INTEGER)');
   const insert = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)');
@@ -164,6 +154,142 @@ test('parseCodexEvents ignores config warnings and normalizes command + usage', 
   assert.equal(parsed.timeline[0].output, 'a.txt\n');
 });
 
+test('parseWorkbuddyEvents parses thinking, tools, tool results, usage snapshots, credits and errors', () => {
+  const cost = (usage, credits, hasCredits = true) => ({
+    _meta: { 'codebuddy.ai/sessionCost': { total: { usage, credits, hasCredits, modelCalls: 1 } } },
+  });
+  const jsonl = [
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: 'wb-session-1', cwd: '/tmp/wb-proj' }),
+    JSON.stringify({
+      type: 'assistant',
+      message: { content: [
+        { type: 'thinking', thinking: '需要检查目录' },
+        { type: 'text', text: '稍等' },
+      ] },
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      message: { content: [
+        { type: 'tool_use', id: 'call-1', name: 'Bash', input: { command: 'ls -la', description: '列出文件' } },
+        { type: 'tool_use', id: 'call-2', name: 'WebFetch', input: { url: 'https://example.com' } },
+        { type: 'tool_use', id: 'call-3', name: 'Read', input: { file_path: '/tmp/a.txt' } },
+      ] },
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: { content: [
+        { type: 'tool_result', tool_use_id: 'call-1', content: [{ type: 'text', text: 'a.txt' }] },
+        { type: 'tool_result', tool_use_id: 'call-2', content: '404', is_error: true },
+      ] },
+    }),
+    JSON.stringify({
+      type: 'system', subtype: 'usage_update',
+      ...cost({ inputTokens: 100, outputTokens: 20, cacheReadTokens: 300, cacheWriteTokens: 10 }, 0.25),
+    }),
+    JSON.stringify({
+      type: 'system', subtype: 'usage_update',
+      ...cost({ inputTokens: 150, outputTokens: 40, cacheReadTokens: 600, cacheWriteTokens: 20 }, 0.5),
+    }),
+    JSON.stringify({ type: 'result', subtype: 'success', result: '  完成  ', ...cost(
+      { inputTokens: 200, outputTokens: 60, cacheReadTokens: 800, cacheWriteTokens: 30 }, 0.75,
+    ) }),
+  ].join('\n');
+
+  const meta = {
+    runId: 'wb1', target: 'workbuddy', pid: 1, mode: 'work',
+    workdir: '', status: 'completed', startedAt: 1000,
+  };
+  const parsed = parseWorkbuddyEvents(jsonl, meta);
+
+  assert.equal(parsed.sessionId, 'wb-session-1');
+  assert.equal(parsed.workdir, '/tmp/wb-proj');
+  assert.equal(parsed.finalText, '完成');
+  assert.equal(parsed.derivedStatus, 'completed');
+  assert.deepEqual(parsed.timeline.map((item) => item.kind), [
+    'thinking', 'command', 'web', 'file_op',
+  ]);
+  assert.equal(parsed.timeline[1].title, '列出文件');
+  assert.equal(parsed.timeline[1].status, 'completed');
+  assert.equal(parsed.timeline[1].output, 'a.txt');
+  assert.equal(parsed.timeline[2].status, 'failed');
+  assert.equal(parsed.timeline[2].output, '404');
+  assert.equal(parsed.timeline[3].status, 'running');
+  assert.equal(parsed.usage.inputTokens, 200);
+  assert.equal(parsed.usage.cacheReadTokens, 800);
+  assert.equal(parsed.usage.outputTokens, 60);
+  assert.equal(parsed.usage.cacheWriteTokens, 30);
+  assert.equal(parsed.usage.totalTokens, 1090);
+  assert.equal(parsed.usage.credits, 0.75);
+  assert.equal(parsed.usage.cacheHitRate, 80);
+});
+
+test('parseWorkbuddyEvents handles result errors, usage fallback and parseEventsByTarget routing', () => {
+  const jsonl = [
+    JSON.stringify({
+      type: 'assistant',
+      message: { content: [{ type: 'text', text: '中间回复' }] },
+    }),
+    JSON.stringify({
+      type: 'result', subtype: 'error_during_execution',
+      errors: ['boom', { message: 'nested' }],
+      usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 300, cache_creation_input_tokens: 5 },
+    }),
+  ].join('\n');
+  const meta = {
+    runId: 'wb2', target: 'workbuddy', pid: 1, mode: 'work',
+    workdir: '/tmp/wb', status: 'completed', startedAt: 1000,
+  };
+  const parsed = parseWorkbuddyEvents(jsonl, meta);
+  assert.equal(parsed.derivedStatus, 'failed');
+  assert.equal(parsed.finalText, '中间回复');
+  assert.deepEqual(parsed.timeline.filter((item) => item.kind === 'error').map((item) => item.detail), [
+    'boom', '{\n  "message": "nested"\n}',
+  ]);
+  assert.equal(parsed.usage.totalTokens, 425);
+  assert.equal(parsed.usage.cacheHitRate, 75);
+  assert.equal(parsed.usage.credits, undefined);
+
+  // Unknown credits (hasCredits: false) must remain undefined instead of 0 (free).
+  const unknownCredits = parseWorkbuddyEvents(
+    JSON.stringify({
+      type: 'result', subtype: 'success', result: 'ok',
+      _meta: { 'codebuddy.ai/sessionCost': { total: { credits: 0, hasCredits: false, usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 }, modelCalls: 1 } } },
+    }),
+    meta,
+  );
+  assert.equal(unknownCredits.usage.credits, undefined);
+
+  // Fallback result.usage where input_tokens includes cache_read_input_tokens must not double-count cacheReadTokens.
+  const dedupFallback = parseWorkbuddyEvents(
+    JSON.stringify({
+      type: 'result', subtype: 'success', result: 'ok',
+      usage: { input_tokens: 18963, output_tokens: 130, cache_read_input_tokens: 9216, cache_creation_input_tokens: 0 },
+    }),
+    meta,
+  );
+  assert.equal(dedupFallback.usage.inputTokens, 9747);
+  assert.equal(dedupFallback.usage.cacheReadTokens, 9216);
+  assert.equal(dedupFallback.usage.totalTokens, 19093);
+
+  // turnUsage-only usage_update updates live token counts before sessionCost appears.
+  const turnOnly = parseWorkbuddyEvents(
+    JSON.stringify({
+      type: 'system', subtype: 'usage_update',
+      _meta: { 'codebuddy.ai/turnUsage': { total: { usage: { input_tokens: 6110, output_tokens: 33, cache_read_input_tokens: 110, cache_creation_input_tokens: 0 }, creditStatus: 'unknown' } } },
+    }),
+    meta,
+  );
+  assert.equal(turnOnly.usage.inputTokens, 6000);
+  assert.equal(turnOnly.usage.outputTokens, 33);
+  assert.equal(turnOnly.usage.totalTokens, 6143);
+  assert.equal(turnOnly.usage.credits, undefined);
+  assert.deepEqual(parseEventsByTarget('workbuddy', jsonl, meta), parsed);
+
+  const failure = parseWorkbuddyEvents(JSON.stringify({ type: 'result', is_error: true, errors: ['fatal'] }), meta);
+  assert.equal(failure.derivedStatus, 'failed');
+  assert.equal(failure.timeline[0].detail, 'fatal');
+});
+
 test('runs-store isolates dsh and sol and safely aborts verified process', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'ask-mon-store-'));
   try {
@@ -174,12 +300,8 @@ test('runs-store isolates dsh and sol and safely aborts verified process', async
     mkdirSync(join(solBase, 'runs'), { recursive: true });
 
     mkdirSync(join(root, 'bin'), { recursive: true });
-    const fakeDsh = join(root, 'bin', process.platform === 'win32' ? 'dsh.exe' : 'dsh');
-    if (process.platform === 'win32') {
-      copyFileSync(process.execPath, fakeDsh);
-    } else {
-      symlinkSync(process.execPath, fakeDsh);
-    }
+    const fakeDsh = join(root, 'bin', 'dsh');
+    symlinkSync(process.execPath, fakeDsh);
     const child = spawn(fakeDsh, ['-e', 'setTimeout(() => {}, 15000)'], {
       stdio: 'ignore',
     });
@@ -194,36 +316,34 @@ test('runs-store isolates dsh and sol and safely aborts verified process', async
 
     try {
       const startedAt = Date.now();
-      if (process.platform !== 'win32') {
-        try {
-          execFileSync('ps', ['-p', String(child.pid), '-o', 'lstart=']);
-        } catch (error) {
-          if (error.code !== 'EPERM') throw error;
-          // Some macOS sandboxes disallow launching the system ps binary.
-          // Supply its output for these two real child processes and verify the actual signal below.
-          const processes = {
-            [child.pid]: { 'comm=': fakeDsh, 'command=': fakeDsh + ' -e script' },
-            [bogusChild.pid]: { 'comm=': process.execPath, 'command=': process.execPath + ' -e script -- dsh' },
-          };
-          const bin = join(root, 'bin');
-          writeFileSync(join(bin, 'processes.json'), JSON.stringify({ startedAt, processes }));
-          const stub = [
-            '#!/usr/bin/env node',
-            "const { startedAt, processes } = require('./processes.json');",
-            'const [, , , pid, , field] = process.argv;',
-            'const info = processes[pid];',
-            'if (!info) process.exit(1);',
-            'console.log(info[field] ?? new Date(startedAt).toUTCString());',
-            '',
-          ].join('\n');
-          writeFileSync(join(bin, 'ps'), stub, { mode: 0o700 });
-          const previousPath = process.env.PATH;
-          process.env.PATH = bin + ':' + (previousPath ?? '');
-          t.after(() => {
-            if (previousPath === undefined) delete process.env.PATH;
-            else process.env.PATH = previousPath;
-          });
-        }
+      try {
+        execFileSync('ps', ['-p', String(child.pid), '-o', 'lstart=']);
+      } catch (error) {
+        if (error.code !== 'EPERM') throw error;
+        // Some macOS sandboxes disallow launching the system ps binary.
+        // Supply its output for these two real child processes and verify the actual signal below.
+        const processes = {
+          [child.pid]: { 'comm=': fakeDsh, 'command=': fakeDsh + ' -e script' },
+          [bogusChild.pid]: { 'comm=': process.execPath, 'command=': process.execPath + ' -e script -- dsh' },
+        };
+        const bin = join(root, 'bin');
+        writeFileSync(join(bin, 'processes.json'), JSON.stringify({ startedAt, processes }));
+        const stub = [
+          '#!/usr/bin/env node',
+          "const { startedAt, processes } = require('./processes.json');",
+          'const [, , , pid, , field] = process.argv;',
+          'const info = processes[pid];',
+          'if (!info) process.exit(1);',
+          'console.log(info[field] ?? new Date(startedAt).toUTCString());',
+          '',
+        ].join('\n');
+        writeFileSync(join(bin, 'ps'), stub, { mode: 0o700 });
+        const previousPath = process.env.PATH;
+        process.env.PATH = bin + ':' + (previousPath ?? '');
+        t.after(() => {
+          if (previousPath === undefined) delete process.env.PATH;
+          else process.env.PATH = previousPath;
+        });
       }
       writeFileSync(
         join(dshBase, 'runs', 'run-dsh-1.meta.json'),
@@ -270,14 +390,10 @@ test('runs-store isolates dsh and sol and safely aborts verified process', async
       );
       writeFileSync(join(solBase, 'runs', 'run-sol-1.events.jsonl'), '');
 
-      try {
-        symlinkSync(
-          join(solBase, 'runs', 'run-sol-1.meta.json'),
-          join(dshBase, 'runs', 'link-escape.meta.json'),
-        );
-      } catch (err) {
-        if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
-      }
+      symlinkSync(
+        join(solBase, 'runs', 'run-sol-1.meta.json'),
+        join(dshBase, 'runs', 'link-escape.meta.json'),
+      );
 
       const dshRuns = listRuns('dsh', dshBase, 30, options);
       const solRuns = listRuns('codex', solBase, 30, options);
@@ -316,12 +432,7 @@ test('runs-store isolates dsh and sol and safely aborts verified process', async
 
       const goodAbort = await abortRun('dsh', 'run-dsh-1', dshBase);
       assert.equal(goodAbort.ok, true, goodAbort.message);
-      const [exitCode, exitSignal] = await childExit;
-      if (process.platform === 'win32') {
-        assert.ok(exitCode !== 0 || exitSignal !== null);
-      } else {
-        assert.deepEqual([exitCode, exitSignal], [null, 'SIGTERM']);
-      }
+      assert.deepEqual(await childExit, [null, 'SIGTERM']);
 
       const detail = await getRunDetail('dsh', 'run-dsh-1', dshBase, options);
       assert.equal(detail?.summary.status, 'aborted');
@@ -371,13 +482,7 @@ test('collectWorkdirDiff ignores poisoned GIT_DIR and diffs tracked + untracked 
 
   const outsideSecret = join(root, 'outside.txt');
   writeFileSync(outsideSecret, 'TOP_SECRET_OUTSIDE\n');
-  let createdEscapeLink = false;
-  try {
-    symlinkSync(outsideSecret, join(repo, 'escape-link.txt'));
-    createdEscapeLink = true;
-  } catch (err) {
-    if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
-  }
+  symlinkSync(outsideSecret, join(repo, 'escape-link.txt'));
 
   const prevGitDir = process.env.GIT_DIR;
   process.env.GIT_DIR = join(repo, '.git');
@@ -387,13 +492,11 @@ test('collectWorkdirDiff ignores poisoned GIT_DIR and diffs tracked + untracked 
 
     const repoRes = await collectWorkdirDiff(repo);
     assert.equal(repoRes.isGitRepo, true);
-    assert.equal(repoRes.totalFiles, createdEscapeLink ? 3 : 2);
+    assert.equal(repoRes.totalFiles, 3);
     assert.ok(repoRes.files.some((f) => f.path === 'a.txt' && f.patch.includes('+v2')));
     assert.ok(repoRes.files.some((f) => f.path === 'new.txt' && f.patch.includes('+hello')));
-    if (createdEscapeLink) {
-      const linkEntry = repoRes.files.find((f) => f.path === 'escape-link.txt');
-      assert.ok(linkEntry && !linkEntry.patch.includes('TOP_SECRET_OUTSIDE'));
-    }
+    const linkEntry = repoRes.files.find((f) => f.path === 'escape-link.txt');
+    assert.ok(linkEntry && !linkEntry.patch.includes('TOP_SECRET_OUTSIDE'));
   } finally {
     if (prevGitDir === undefined) delete process.env.GIT_DIR;
     else process.env.GIT_DIR = prevGitDir;
@@ -552,7 +655,7 @@ test('historical attribution trusts command output and refreshes its transcript 
   const logs = join(root, "logs with 'spaces'");
   mkdirSync(logs);
   const alias = join(root, 'alias');
-  symlinkSync(logs, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(logs, alias);
   const realLog = join(logs, 'old.log');
   // The log need not exist when the parent resolves through a symlink.
   writeRun(baseDir, 'old', { logPath: join(alias, 'old.log') });
@@ -617,15 +720,8 @@ test('SQLite snapshots see uncheckpointed WAL changes, leave the source untouche
   assert.deepEqual(source.map(([name]) => name), ['conversation_summaries.db', 'conversation_summaries.db-shm', 'conversation_summaries.db-wal']);
   assert.ok(source[2][2].length > 32);
   const previousTmpDir = process.env.TMPDIR;
-  const previousTemp = process.env.TEMP;
-  const previousTmp = process.env.TMP;
   const previousAgyDir = process.env.AGY_DATA_DIR;
-  const setTemp = (dir) => {
-    process.env.TMPDIR = dir;
-    process.env.TEMP = dir;
-    process.env.TMP = dir;
-  };
-  setTemp(snapshotsDir);
+  process.env.TMPDIR = snapshotsDir;
   process.env.AGY_DATA_DIR = antigravityDir;
   try {
     assert.equal(defaultAntigravityDir(), antigravityDir);
@@ -635,12 +731,12 @@ test('SQLite snapshots see uncheckpointed WAL changes, leave the source untouche
     assert.deepEqual(before(), source);
     assert.deepEqual(readdirSync(snapshotsDir), []);
 
-    setTemp(antigravityDir);
+    process.env.TMPDIR = antigravityDir;
     const protectedDir = await getMonitorSnapshot('codex', options);
     assert.equal(protectedDir.activeWindowId, ALL_WINDOWS_ID);
     assert.deepEqual(readdirSync(antigravityDir).sort(), source.map(([name]) => name));
     assert.deepEqual(before(), source);
-    setTemp(snapshotsDir);
+    process.env.TMPDIR = snapshotsDir;
 
     const fallbackDir = join(root, 'fallback');
     const title = '界'.repeat(60);
@@ -666,10 +762,6 @@ test('SQLite snapshots see uncheckpointed WAL changes, leave the source untouche
   } finally {
     if (previousTmpDir === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = previousTmpDir;
-    if (previousTemp === undefined) delete process.env.TEMP;
-    else process.env.TEMP = previousTemp;
-    if (previousTmp === undefined) delete process.env.TMP;
-    else process.env.TMP = previousTmp;
     if (previousAgyDir === undefined) delete process.env.AGY_DATA_DIR;
     else process.env.AGY_DATA_DIR = previousAgyDir;
   }
@@ -731,15 +823,6 @@ test('run detail prefers metadata and recovers only nearby target command prompt
   const alphaDetail = await getRunDetail('codex', 'alpha-work', baseDir, options);
   assert.equal(alphaDetail.prompt, 'alpha work prompt');
   assert.equal(alphaDetail.promptSource, 'transcript');
-
-  // Windows .cmd / node .mjs invocations and drive paths should also recover prompts cleanly.
-  writeRun(baseDir, 'win-dsh', { target: 'dsh', agyConversationId: 'win-conv', mode: 'work', workdir: 'C:\\proj\\demo', startedAt: STARTED_AT });
-  writeTranscript(antigravityDir, 'win-conv',
-    codexCall(500, 'ask-dsh.cmd C:\\proj\\demo "在 Windows 上修好路径解析"'),
-  );
-  const winDshDetail = await getRunDetail('dsh', 'win-dsh', baseDir, options);
-  assert.equal(winDshDetail.prompt, '在 Windows 上修好路径解析');
-  assert.equal(winDshDetail.promptSource, 'transcript');
 });
 
 test('payload limits preserve the selected window, first fifteen windows and prompt provenance', async (t) => {
@@ -775,6 +858,7 @@ test('payload limits preserve the selected window, first fifteen windows and pro
 const defaultConfigs = {
   codex: { workModel: 'gpt-6.2-sol', reviewModel: 'gpt-6.2-astra', effort: 'high' },
   dsh: { workModel: 'deepseek-v4.1-flash', reviewModel: 'deepseek-v4-pro', provider: '', workProvider: '', reviewProvider: '' },
+  workbuddy: { workModel: 'hy4flash-free', reviewModel: 'hy4flash-free', effort: 'high' },
 };
 
 for (const target of ['codex', 'dsh']) {
@@ -804,10 +888,8 @@ for (const target of ['codex', 'dsh']) {
     assert.throws(() => lstatSync(baseDir), { code: 'ENOENT' });
 
     assert.deepEqual(saveConfig(target, input, baseDir, clientHomeDir), { ...initial, config });
-    if (process.platform !== 'win32') {
-      assert.equal(statSync(baseDir).mode & 0o777, 0o700);
-      assert.equal(statSync(configPath).mode & 0o777, 0o600);
-    }
+    assert.equal(statSync(baseDir).mode & 0o777, 0o700);
+    assert.equal(statSync(configPath).mode & 0o777, 0o600);
     assert.equal(readFileSync(configPath, 'utf8'), JSON.stringify(config, null, 2) + '\n');
     assert.deepEqual(loadConfig(target, baseDir), config);
 
@@ -819,9 +901,7 @@ for (const target of ['codex', 'dsh']) {
     };
     saveConfig(target, nextConfig, baseDir, clientHomeDir);
     assert.notEqual(statSync(configPath).ino, originalInode);
-    if (process.platform !== 'win32') {
-      assert.equal(statSync(configPath).mode & 0o777, 0o600);
-    }
+    assert.equal(statSync(configPath).mode & 0o777, 0o600);
     assert.deepEqual(loadConfig(target, baseDir), nextConfig);
     assert.deepEqual(readdirSync(baseDir), ['config.json']);
 
@@ -836,10 +916,14 @@ for (const target of ['codex', 'dsh']) {
     const defaults = defaultConfigs[target];
     const mixed = {
       workModel: 'valid/work', reviewModel: 'bad;review',
-      ...(target === 'codex' ? { effort: 'ultra' } : { provider: 'bad\nprovider' }),
+      ...(target === 'codex' || target === 'workbuddy' ? { effort: 'ultra' } : { provider: 'bad\nprovider' }),
     };
     writeFileSync(configPath, JSON.stringify(mixed));
-    assert.deepEqual(loadConfig(target, baseDir), { ...defaults, workModel: mixed.workModel });
+    assert.deepEqual(loadConfig(target, baseDir), {
+      ...defaults,
+      workModel: mixed.workModel,
+      ...(target === 'workbuddy' ? { effort: 'high' } : {}),
+    });
     const json = JSON.stringify(mixed);
     const maxSize = json.padEnd(32768);
     writeFileSync(configPath, maxSize);
@@ -860,12 +944,98 @@ for (const target of ['codex', 'dsh']) {
   });
 }
 
+test('config-store saves, reads and resets workbuddy configuration', (t) => {
+  const { root } = fixture(t);
+  const baseDir = join(root, 'workbuddy-monitor');
+  const clientHomeDir = join(root, 'client');
+  const configPath = join(baseDir, 'config.json');
+  const defaults = defaultConfigs.workbuddy;
+  const initial = getConfigPayload('workbuddy', baseDir, clientHomeDir);
+  assert.deepEqual(initial.defaults, defaults);
+  assert.deepEqual(initial.config, defaults);
+  assert.equal(initial.target, 'workbuddy');
+  assert.equal(initial.configPath, configPath);
+  assert.deepEqual(initial.workbuddyModels[0], { id: 'hy4flash-free', name: 'Hy4 flash', credits: 'x0.00 credits' });
+
+  const input = { workModel: '  work/model  ', reviewModel: '\treview/model\n', effort: 'minimal' };
+  const config = { workModel: 'work/model', reviewModel: 'review/model', effort: 'minimal' };
+  assert.deepEqual(saveConfig('workbuddy', input, baseDir, clientHomeDir).config, config);
+  assert.deepEqual(loadConfig('workbuddy', baseDir), config);
+  assert.equal(readFileSync(configPath, 'utf8'), JSON.stringify(config, null, 2) + '\n');
+
+  writeFileSync(configPath, JSON.stringify({ ...config, effort: 'ultra' }));
+  assert.deepEqual(loadConfig('workbuddy', baseDir), { ...config, effort: 'high' });
+  assert.deepEqual(resetConfig('workbuddy', baseDir, clientHomeDir), initial);
+  assert.deepEqual(loadConfig('workbuddy', baseDir), defaults);
+  assert.throws(() => saveConfig('workbuddy', { ...defaults, effort: 'ultra' }, baseDir, clientHomeDir), /推理强度/);
+  assert.throws(() => saveConfig('workbuddy', { ...defaults, workModel: 'bad;model' }, baseDir, clientHomeDir), /工作模型/);
+  assert.throws(() => saveConfig('workbuddy', { ...defaults, reviewModel: '' }, baseDir, clientHomeDir), /审查模型/);
+});
+
+test('config-store discovers WorkBuddy models from local_storage and filters non-chat models', (t) => {
+  const { root, baseDir } = fixture(t);
+  const clientHomeDir = join(root, 'codebuddy');
+  const storage = join(clientHomeDir, 'local_storage');
+  mkdirSync(storage, { recursive: true });
+  writeFileSync(join(storage, 'entry_models.info'), JSON.stringify({ data: [
+    { models: [
+      { id: 'hy4flash-free', name: 'Hy4 flash', credits: 'x0.00 credits' },
+      { id: 'custom-model', name: 'Custom', credits: 'x1.20 credits', vendor: 'tencent' },
+      { id: 'image-model', name: 'Image' },
+      { id: 'video-model', name: 'Video' },
+      { id: 'bad;id', name: 'Bad' },
+    ] },
+  ] }));
+  writeFileSync(join(storage, 'entry_token_auth.info'), JSON.stringify({ data: [
+    { models: [{ id: 'secret-model', name: 'Secret', credits: 'x0.01 credits' }] },
+  ] }));
+  writeFileSync(join(storage, 'entry_broken.info'), '{broken');
+  writeFileSync(join(storage, 'entry_huge.info'), 'x'.repeat(1024 * 1024 + 1));
+  writeRun(baseDir, 'a-workbuddy', { target: 'workbuddy', model: 'history/wb' });
+  writeRun(baseDir, 'b-codex', { target: 'codex', model: 'history/codex' });
+
+  const result = discoverSuggestions('workbuddy', baseDir, clientHomeDir);
+  assert.deepEqual(result.workbuddyModels, [
+    { id: 'hy4flash-free', name: 'Hy4 flash', credits: 'x0.00 credits' },
+    { id: 'custom-model', name: 'Custom', credits: 'x1.20 credits' },
+    { id: 'history/wb', name: 'history/wb' },
+  ]);
+  assert.deepEqual(result.suggestedModels, ['hy4flash-free', 'custom-model', 'history/wb']);
+  assert.deepEqual(readdirSync(storage).sort(), [
+    'entry_broken.info', 'entry_huge.info', 'entry_models.info', 'entry_token_auth.info',
+  ]);
+
+  const fallback = discoverSuggestions('workbuddy', join(root, 'empty'), join(root, 'missing-client'));
+  assert.equal(fallback.workbuddyModels[0].id, 'hy4flash-free');
+  assert.equal(fallback.workbuddyModels.length, 8);
+});
+
+test('config-store protects CodeBuddy and WorkBuddy native dirs from writes', (t) => {
+  const { root, baseDir } = fixture(t);
+  const clientHomeDir = join(root, 'codebuddy');
+  const previous = process.env.ASK_WORKBUDDY_HOME;
+  process.env.ASK_WORKBUDDY_HOME = join(root, 'custom-home');
+  try {
+    assert.equal(defaultBaseDir('workbuddy'), join(root, 'custom-home'));
+  } finally {
+    if (previous === undefined) delete process.env.ASK_WORKBUDDY_HOME;
+    else process.env.ASK_WORKBUDDY_HOME = previous;
+  }
+
+  for (const dir of [clientHomeDir]) {
+    assert.throws(() => saveConfig('workbuddy', defaultConfigs.workbuddy, dir, clientHomeDir), /受保护/);
+    assert.throws(() => resetConfig('workbuddy', dir, clientHomeDir), /受保护/);
+  }
+  assert.deepEqual(saveConfig('workbuddy', defaultConfigs.workbuddy, baseDir, clientHomeDir).config, defaultConfigs.workbuddy);
+  assert.equal(existsSync(join(homedir(), '.codebuddy', 'config.json')), false);
+});
+
 test('config-store rejects values outside the Bash whitelists', (t) => {
   const { root } = fixture(t);
   const baseDir = join(root, 'monitor');
   const clientHomeDir = join(root, 'client');
   for (const invalid of ['has space', 'bad;arg', 'two\nlines', 'bad`command`', '/leading', 'a'.repeat(121)]) {
-    for (const target of ['codex', 'dsh']) {
+    for (const target of ['codex', 'dsh', 'workbuddy']) {
       const defaults = defaultConfigs[target];
       assert.throws(() => saveConfig(target, { ...defaults, workModel: invalid }, baseDir, clientHomeDir), /工作模型/);
       assert.throws(() => saveConfig(target, { ...defaults, reviewModel: invalid }, baseDir, clientHomeDir), /审查模型/);
@@ -919,35 +1089,26 @@ test('config-store rejects symlink writes and preserves the links on read and re
   mkdirSync(outside);
   writeFileSync(outsideConfig, raw);
   const configPath = join(baseDir, 'config.json');
-  let canFileSymlink = false;
-  try {
-    symlinkSync(outsideConfig, configPath);
-    canFileSymlink = true;
-  } catch (err) {
-    if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
-  }
+  symlinkSync(outsideConfig, configPath);
   const linkedDir = join(root, 'linked-monitor');
-  symlinkSync(outside, linkedDir, process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(outside, linkedDir, 'dir');
 
-  const symlinkDirs = canFileSymlink ? [baseDir, linkedDir + '/'] : [linkedDir + '/'];
-  for (const directory of symlinkDirs) {
+  for (const directory of [baseDir, linkedDir + '/']) {
     assert.deepEqual(loadConfig('codex', directory), defaultConfigs.codex);
     assert.throws(() => saveConfig('codex', defaultConfigs.codex, directory, clientHomeDir), /配置文件|配置目录/);
     assert.throws(() => resetConfig('codex', directory, clientHomeDir), /配置文件|配置目录/);
   }
-  if (canFileSymlink) assert.ok(lstatSync(configPath).isSymbolicLink());
+  assert.ok(lstatSync(configPath).isSymbolicLink());
   assert.ok(lstatSync(linkedDir).isSymbolicLink());
   assert.equal(readFileSync(outsideConfig, 'utf8'), raw);
   assert.deepEqual(readdirSync(outside), ['config.json']);
 
-  if (canFileSymlink) {
-    rmSync(configPath);
-    symlinkSync(join(outside, 'missing.json'), configPath);
-    assert.throws(() => saveConfig('dsh', defaultConfigs.dsh, baseDir, clientHomeDir), /符号链接/);
-    assert.throws(() => resetConfig('dsh', baseDir, clientHomeDir), /符号链接/);
-    assert.ok(lstatSync(configPath).isSymbolicLink());
-    assert.deepEqual(readdirSync(baseDir).sort(), ['config.json', 'runs']);
-  }
+  rmSync(configPath);
+  symlinkSync(join(outside, 'missing.json'), configPath);
+  assert.throws(() => saveConfig('dsh', defaultConfigs.dsh, baseDir, clientHomeDir), /符号链接/);
+  assert.throws(() => resetConfig('dsh', baseDir, clientHomeDir), /符号链接/);
+  assert.ok(lstatSync(configPath).isSymbolicLink());
+  assert.deepEqual(readdirSync(baseDir).sort(), ['config.json', 'runs']);
 
   // Protected native dirs (direct, nested, or reached via an ancestor symlink) must reject both save and reset.
   mkdirSync(clientHomeDir, { recursive: true });
@@ -956,7 +1117,7 @@ test('config-store rejects symlink writes and preserves the links on read and re
   const nestedReal = join(clientHomeDir, 'sub');
   mkdirSync(nestedReal);
   const parentLink = join(root, 'parent-link');
-  symlinkSync(clientHomeDir, parentLink, process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(clientHomeDir, parentLink, 'dir');
   for (const forbidden of [clientHomeDir, nestedReal, join(parentLink, 'sub'), join(parentLink, 'new-child')]) {
     assert.throws(() => saveConfig('dsh', defaultConfigs.dsh, forbidden, clientHomeDir), /受保护/);
     assert.throws(() => resetConfig('dsh', forbidden, clientHomeDir), /受保护/);
@@ -1214,6 +1375,12 @@ for (const cfg of [
     uri: 'ui://ask-codex/monitor.html',
     title: 'Codex 监控',
   },
+  {
+    target: 'workbuddy',
+    openTool: 'open_workbuddy_monitor',
+    uri: 'ui://ask-workbuddy/monitor.html',
+    title: 'WorkBuddy 监控',
+  },
 ]) {
   test(`MCP stdio handshake & resource check for ${cfg.target}`, async (t) => {
     const { root, baseDir, antigravityDir } = windowFixture(t);
@@ -1255,9 +1422,11 @@ for (const cfg of [
         AGY_DATA_DIR: antigravityDir,
         ASK_CODEX_HOME: baseDir,
         ASK_DSH_HOME: baseDir,
+        ASK_WORKBUDDY_HOME: baseDir,
         ASK_MONITOR_HTML: htmlPath,
         CODEX_HOME: clientHomeDir,
         DSH_HOME: clientHomeDir,
+        CODEBUDDY_HOME: clientHomeDir,
       },
     });
     const client = new Client({ name: 'test-client', version: '1.0.0' });
@@ -1306,7 +1475,15 @@ for (const cfg of [
       assert.deepEqual(initial.defaults, defaultConfigs[cfg.target]);
       assert.deepEqual(initial.config, initial.defaults);
       assert.ok(initial.suggestedModels.includes(initial.defaults.workModel));
-      if (cfg.target === 'dsh') {
+      if (cfg.target === 'workbuddy') {
+        assert.deepEqual(initial.suggestedModels, [
+          'hy4flash-free', 'hy4std', 'deepseek-v4.1-flash', 'deepseek-v4-pro',
+          'glm-5.3-flash', 'glm-5.4', 'kimi-k3.1-pro', 'minimax-m4',
+        ]);
+        assert.equal(initial.workbuddyModels?.[0].id, 'hy4flash-free');
+        assert.equal('providerCatalog' in initial, false);
+        assert.equal('desktopDefault' in initial, false);
+      } else if (cfg.target === 'dsh') {
         assert.deepEqual(initial.suggestedProviders, ['stdio-provider', 'workbuddy', 'deepseek-official']);
         assert.deepEqual(initial.providerCatalog[0], {
           id: 'stdio-provider', displayName: 'stdio-provider', models: [{ id: 'stdio/work', name: 'stdio/work' }],
@@ -1319,7 +1496,9 @@ for (const cfg of [
 
       const input = {
         workModel: 'stdio/work', reviewModel: 'stdio/review',
-        ...(cfg.target === 'codex' ? { effort: 'low' } : { workProvider: 'stdio-provider', reviewProvider: 'deepseek-official' }),
+        ...(cfg.target === 'codex' ? { effort: 'low' }
+          : cfg.target === 'workbuddy' ? { effort: 'minimal' }
+            : { workProvider: 'stdio-provider', reviewProvider: 'deepseek-official' }),
       };
       const config = cfg.target === 'dsh' ? { ...input, provider: input.workProvider } : input;
       assert.deepEqual(await call(saveConfigTool, input), { ok: true, ...initial, config });
@@ -1330,6 +1509,12 @@ for (const cfg of [
       });
       assert.equal(refused.isError, true);
       assert.match(refused.content[0].text, /工作模型/);
+      if (cfg.target !== 'dsh') {
+        const invalidEffort = await client.callTool({
+          name: saveConfigTool, arguments: { ...config, effort: 'ultra' },
+        });
+        assert.equal(invalidEffort.isError, true);
+      }
       const wrongType = await client.callTool({
         name: saveConfigTool, arguments: { ...config, workModel: 42 },
       });
@@ -1340,19 +1525,11 @@ for (const cfg of [
       assert.throws(() => lstatSync(configPath), { code: 'ENOENT' });
       assert.deepEqual(await call(getConfigTool), initial);
 
-      let createdConfigSymlink = false;
-      try {
-        symlinkSync(htmlPath, configPath);
-        createdConfigSymlink = true;
-      } catch (err) {
-        if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
-      }
-      if (createdConfigSymlink) {
-        const failedWrite = await client.callTool({ name: saveConfigTool, arguments: config });
-        assert.equal(failedWrite.isError, true);
-        assert.match(failedWrite.content[0].text, /符号链接/);
-        assert.deepEqual(await call(getConfigTool), initial);
-      }
+      symlinkSync(htmlPath, configPath);
+      const failedWrite = await client.callTool({ name: saveConfigTool, arguments: config });
+      assert.equal(failedWrite.isError, true);
+      assert.match(failedWrite.content[0].text, /符号链接/);
+      assert.deepEqual(await call(getConfigTool), initial);
 
       if (cfg.target === 'codex') {
         const byWindow = await call(cfg.openTool, { conversationId: 'agent-A' });
@@ -1384,8 +1561,63 @@ for (const cfg of [
         assert.equal(all.detail.summary.runId, 'external');
         assert.equal(all.detail.summary.rootConversationId, undefined);
       }
+
+      if (cfg.target === 'workbuddy') {
+        const tools = (await client.listTools()).tools.map((entry) => entry.name);
+        for (const name of [
+          'open_workbuddy_monitor', 'workbuddy_list_runs', 'workbuddy_get_run_detail',
+          'workbuddy_abort_run', 'workbuddy_get_config', 'workbuddy_save_config',
+          'workbuddy_reset_config',
+        ]) {
+          assert.ok(tools.includes(name), `Missing tool ${name}`);
+        }
+        assert.deepEqual(getTargetConfig('workbuddy'), {
+          target: 'workbuddy',
+          title: 'WorkBuddy 监控',
+          serverName: 'ask-workbuddy-monitor',
+          resourceUri: 'ui://ask-workbuddy/monitor.html',
+          openToolName: 'open_workbuddy_monitor',
+          listToolName: 'workbuddy_list_runs',
+          detailToolName: 'workbuddy_get_run_detail',
+          abortToolName: 'workbuddy_abort_run',
+          getConfigToolName: 'workbuddy_get_config',
+          saveConfigToolName: 'workbuddy_save_config',
+          resetConfigToolName: 'workbuddy_reset_config',
+        });
+        const list = await call('workbuddy_list_runs', {});
+        assert.equal(list.target, 'workbuddy');
+        assert.equal('detail' in list, false);
+        const detail = await call('workbuddy_get_run_detail', {});
+        assert.equal(detail.target, 'workbuddy');
+      }
     } finally {
       await client.close();
     }
   });
 }
+
+test('matchesTargetExecutable accepts CodeBuddy node shebangs and rejects unrelated scripts referencing package paths', () => {
+  assert.equal(matchesTargetExecutable('node', 'node /opt/homebrew/bin/codebuddy -p hi', 'workbuddy'), true);
+  assert.equal(matchesTargetExecutable('node', 'node --optimize-for-size --max-semi-space-size=2 /opt/homebrew/bin/codebuddy-lowmem -p hi', 'workbuddy'), true);
+  assert.equal(matchesTargetExecutable('node', 'node --require codebuddy other.js', 'workbuddy'), false);
+  assert.equal(matchesTargetExecutable('node', 'node -r codebuddy other.js', 'workbuddy'), false);
+  assert.equal(matchesTargetExecutable('node', 'node /tmp/inspect.js /opt/homebrew/lib/node_modules/@tencent-ai/codebuddy-code/', 'workbuddy'), false);
+  assert.equal(matchesTargetExecutable('node', 'node /tmp/check.js "/Applications/CodeBuddy Code.app/Contents/MacOS/codebuddy"', 'workbuddy'), false);
+});
+
+test('protectedNativeDirs blocks exact overlap when CODEBUDDY_HOME and baseDir both point at HOME', (t) => {
+  const prev = process.env.CODEBUDDY_HOME;
+  process.env.CODEBUDDY_HOME = homedir();
+  t.after(() => {
+    if (prev === undefined) delete process.env.CODEBUDDY_HOME;
+    else process.env.CODEBUDDY_HOME = prev;
+  });
+  assert.throws(
+    () => saveConfig('workbuddy', { workModel: 'hy4flash-free', reviewModel: 'hy4flash-free', effort: 'high' }, homedir(), homedir()),
+    /受保护/,
+  );
+  assert.throws(
+    () => resetConfig('workbuddy', homedir(), homedir()),
+    /受保护/,
+  );
+});

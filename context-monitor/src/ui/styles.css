@@ -624,6 +624,11 @@ body {
   color: var(--ok);
 }
 
+.ext-pill-workbuddy {
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+}
+
 .ext-run-mode {
   font-size: 11.5px;
   font-weight: 600;

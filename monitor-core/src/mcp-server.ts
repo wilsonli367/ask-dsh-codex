@@ -18,51 +18,10 @@ import {
   getMonitorSnapshot,
 } from './runs-store.js';
 import type { MonitorTarget } from './types.js';
+import { getTargetConfig, type TargetConfig } from './mcp-server-target.js';
 
-export interface TargetConfig {
-  target: MonitorTarget;
-  title: string;
-  serverName: string;
-  resourceUri: string;
-  openToolName: string;
-  listToolName: string;
-  detailToolName: string;
-  abortToolName: string;
-  getConfigToolName: string;
-  saveConfigToolName: string;
-  resetConfigToolName: string;
-}
+export { getTargetConfig, type TargetConfig } from './mcp-server-target.js';
 
-export function getTargetConfig(target: MonitorTarget): TargetConfig {
-  if (target === 'dsh') {
-    return {
-      target: 'dsh',
-      title: 'DSH 监控',
-      serverName: 'ask-dsh-monitor',
-      resourceUri: 'ui://ask-dsh/monitor.html',
-      openToolName: 'open_dsh_monitor',
-      listToolName: 'dsh_list_runs',
-      detailToolName: 'dsh_get_run_detail',
-      abortToolName: 'dsh_abort_run',
-      getConfigToolName: 'dsh_get_config',
-      saveConfigToolName: 'dsh_save_config',
-      resetConfigToolName: 'dsh_reset_config',
-    };
-  }
-  return {
-    target: 'codex',
-    title: 'Codex 监控',
-    serverName: 'ask-codex-monitor',
-    resourceUri: 'ui://ask-codex/monitor.html',
-    openToolName: 'open_codex_monitor',
-    listToolName: 'codex_list_runs',
-    detailToolName: 'codex_get_run_detail',
-    abortToolName: 'codex_abort_run',
-    getConfigToolName: 'codex_get_config',
-    saveConfigToolName: 'codex_save_config',
-    resetConfigToolName: 'codex_reset_config',
-  };
-}
 
 export function createMonitorServer(
   target: MonitorTarget,
@@ -305,8 +264,8 @@ export function createMonitorServer(
 function parseCliTarget(argv: string[]): MonitorTarget {
   const idx = argv.indexOf('--target');
   const val = idx !== -1 ? argv[idx + 1] : process.env.ASK_MONITOR_TARGET;
-  if (val === 'dsh' || val === 'codex') return val;
-  throw new Error('Missing or invalid --target (expected "dsh" or "codex")');
+  if (val === 'dsh' || val === 'codex' || val === 'workbuddy') return val;
+  throw new Error('Missing or invalid --target (expected "dsh", "codex" or "workbuddy")');
 }
 
 const isMain = Boolean(

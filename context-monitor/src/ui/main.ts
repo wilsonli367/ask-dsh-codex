@@ -865,19 +865,33 @@ function fmtExternalStatusBadge(status: string): string {
   return `<span class="badge badge-ok">完成</span>`;
 }
 
+function fmtCredits(credits: number | undefined): string {
+  if (typeof credits !== "number" || !Number.isFinite(credits) || credits <= 0) return "0 积分";
+  if (credits < 0.01) return `${Number(credits.toFixed(4))} 积分`;
+  return `${Number(credits.toFixed(2))} 积分`;
+}
+
 function renderExternalRunRow(run: ExternalRunItem, usdToCnyRate: number): string {
   const toolBadge =
     run.tool === "codex"
       ? `<span class="ext-pill ext-pill-codex">Codex</span>`
-      : `<span class="ext-pill ext-pill-dsh">DSH</span>`;
+      : run.tool === "workbuddy"
+        ? `<span class="ext-pill ext-pill-workbuddy">WorkBuddy</span>`
+        : `<span class="ext-pill ext-pill-dsh">DSH</span>`;
   const modeLabel = fmtExternalMode(run.mode);
   const shortModel = run.model ? run.model.replace(/^gpt-6\.2-/i, "") : "未知模型";
   const costText =
     run.tool === "dsh"
       ? "¥0.00 ($0.00)"
-      : run.unpricedLegacy
-        ? "未估费"
-        : fmtDualCost(run.estimatedCostUsd, usdToCnyRate);
+      : run.tool === "workbuddy"
+        ? fmtCredits(run.credits)
+        : run.unpricedLegacy
+          ? "未估费"
+          : fmtDualCost(run.estimatedCostUsd, usdToCnyRate);
+  const costMuted =
+    run.tool === "dsh" ||
+    run.unpricedLegacy ||
+    (run.tool === "workbuddy" && !(typeof run.credits === "number" && run.credits > 0));
   const tokenTitle = run.unpricedLegacy
     ? `旧版纯文本日志，仅记录总计 ${fmtExact(run.totalTokens)} tokens（无分项）`
     : `新增输入 ${fmtExact(run.inputTokens)} · 缓存读 ${fmtExact(run.cacheReadTokens)} · 缓存写 ${fmtExact(run.cacheWriteTokens)} · 输出 ${fmtExact(run.outputTokens)}`;
@@ -909,7 +923,7 @@ function renderExternalRunRow(run: ExternalRunItem, usdToCnyRate: number): strin
         <div class="ext-run-right mono">
           <span class="ext-run-time">${fmtShortTime(run.startedAt)}</span>
           <span class="ext-run-tokens" title="${escapeHtml(tokenTitle)}">${fmtTokens(run.totalTokens)}</span>
-          <span class="ext-run-cost ${run.tool === "dsh" || run.unpricedLegacy ? "muted" : ""}">${escapeHtml(costText)}</span>
+          <span class="ext-run-cost ${costMuted ? "muted" : ""}">${escapeHtml(costText)}</span>
         </div>
       </div>
       ${
@@ -1002,6 +1016,22 @@ function renderQuotaAndExternalRow(
     external.codex.models.length > 0
       ? external.codex.models.map((m) => m.replace(/^gpt-6\.2-/i, "")).join("/")
       : "Sol/Astra";
+  const wbStats = external.workbuddy ?? {
+    runCount: 0,
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: 0,
+    cacheSavingsUsd: 0,
+    models: [],
+    unpricedLegacyRuns: 0,
+    unpricedLegacyTokens: 0,
+    totalCredits: 0,
+  };
+  const wbModels = wbStats.models.length > 0 ? wbStats.models.slice(0, 3).join("/") : "CodeBuddy CLI";
+  const wb7d = recent7dFallback?.workbuddy;
   const legacyNote =
     external.codex.unpricedLegacyRuns > 0
       ? ` · 含 ${external.codex.unpricedLegacyRuns} 次旧日志 (${fmtTokens(external.codex.unpricedLegacyTokens)}) 无分项未估费`
@@ -1053,12 +1083,12 @@ function renderQuotaAndExternalRow(
 
       <div class="kpi-card">
         <div class="quota-row-head">
-          <span class="kpi-label">ask-codex &amp; ask-dsh 估费（${escapeHtml(scopeLabel)}）</span>
+          <span class="kpi-label">外部派单估费与积分（${escapeHtml(scopeLabel)}）</span>
           ${extBadge}
         </div>
         <div class="kpi-value ext-dual-hero">
           <span>${fmtCny(external.totalEstimatedCostUsd, usdToCnyRate)}</span>
-          <span class="ext-usd-sub">${fmtUsd(external.totalEstimatedCostUsd)}</span>
+          <span class="ext-usd-sub">${fmtUsd(external.totalEstimatedCostUsd)}${typeof wbStats.totalCredits === "number" && wbStats.totalCredits > 0 ? ` · ${fmtCredits(wbStats.totalCredits)}` : ""}</span>
         </div>
         <div class="ext-breakdown">
           <div class="ext-row">
@@ -1069,12 +1099,16 @@ function renderQuotaAndExternalRow(
             <span class="ext-tag">ask-dsh <span class="muted" style="font-weight:400">(WorkBuddy 暂免)</span></span>
             <span class="mono muted">¥0.00 ($0.00) · ${external.dsh.runCount} 次 · ${fmtTokens(external.dsh.totalTokens)}</span>
           </div>
+          <div class="ext-row">
+            <span class="ext-tag">ask-workbuddy <span class="muted" style="font-weight:400">(${escapeHtml(wbModels)})</span></span>
+            <span class="mono ${!(typeof wbStats.totalCredits === "number" && wbStats.totalCredits > 0) ? "muted" : ""}">${fmtCredits(wbStats.totalCredits)} · ${wbStats.runCount} 次 · ${fmtTokens(wbStats.totalTokens)}</span>
+          </div>
         </div>
         <div class="ext-card-foot">
           <div class="kpi-sub">
             ${
               recent7dFallback
-                ? `全机近 7 天：Codex ${fmtDualCost(recent7dFallback.codex.estimatedCostUsd, usdToCnyRate)} (${recent7dFallback.codex.runCount} 次)${escapeHtml(recent7dLegacyNote)} · DSH ¥0.00 ($0.00) (${recent7dFallback.dsh.runCount} 次)${escapeHtml(legacyNote)}`
+                ? `全机近 7 天：Codex ${fmtDualCost(recent7dFallback.codex.estimatedCostUsd, usdToCnyRate)} (${recent7dFallback.codex.runCount} 次)${escapeHtml(recent7dLegacyNote)} · DSH ¥0.00 ($0.00) (${recent7dFallback.dsh.runCount} 次) · WB ${fmtCredits(wb7d?.totalCredits)} (${wb7d?.runCount ?? 0} 次)${escapeHtml(legacyNote)}`
                 : `按 MyArtHub 站内实付基础档估算 · 汇率 1:${Number(usdToCnyRate.toFixed(2))}（缓存约省 ${fmtDualCost(external.codex.cacheSavingsUsd, usdToCnyRate)}）${escapeHtml(legacyNote)}`
             }
           </div>

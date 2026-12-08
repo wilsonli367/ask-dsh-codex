@@ -15,6 +15,7 @@ interface EnginePaths {
   dataDir: string;
   codexDir?: string;
   dshDir?: string;
+  workbuddyDir?: string;
 }
 
 interface QueryOptions {
@@ -73,7 +74,7 @@ function parseTranscript(text: string): ParsedTranscript {
   const transcript: ParsedTranscript = { title: "", turns: [], compactions: [], errors: [], externalLogPaths: [] };
   const externalLogPaths = new Set<string>();
   const logDeclaration =
-    /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"`<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
+    /(?:^|\r?\n)[ \t]*(?:过程日志:|(?:Codex|DeepSeek|WorkBuddy)\s+运行失败,\s*日志:)[ \t]*((?:\/|[A-Za-z]:[\\/])[^\r\n"`<>]+?\.log)(?=[ \t]*(?:\r?\n|$))/g;
   let previousTime = MISSING_TIME;
   let sawUserInput = false;
   let precededByError = false;
@@ -630,9 +631,9 @@ function buildOverview(
   };
 }
 
-export function createDataEngine({ antigravityDir, dataDir, codexDir, dshDir }: EnginePaths) {
+export function createDataEngine({ antigravityDir, dataDir, codexDir, dshDir, workbuddyDir }: EnginePaths) {
   const cache = new Map<string, CachedTranscript>();
-  const readExternal = createExternalToolReader(codexDir, dshDir);
+  const readExternal = createExternalToolReader(codexDir, dshDir, workbuddyDir);
 
   function scanTranscripts(): Map<string, CachedTranscript> {
     const files = new Map<string, CachedTranscript>();
@@ -932,6 +933,7 @@ export function fitPayloadUnderLimit<T extends object>(payload: T, maxBytes = 82
     if (!external) continue;
     shorten(external.codex.models, (models) => { external.codex.models = models; }, false);
     shorten(external.dsh.models, (models) => { external.dsh.models = models; }, false);
+    shorten(external.workbuddy.models, (models) => { external.workbuddy.models = models; }, false);
   }
   if (!fits(fitted)) throw new RangeError("Context Monitor response exceeds the payload byte limit");
   return fitted;

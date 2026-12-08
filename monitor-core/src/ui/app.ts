@@ -19,6 +19,9 @@ import {
   type RunSummary,
   type TimelineItem,
   type WindowOption,
+  type WorkbuddyEffort,
+  type WorkbuddyModelOption,
+  type WorkbuddyMonitorConfig,
 } from '../types.js';
 
 declare const __MONITOR_TARGET__: MonitorTarget;
@@ -26,13 +29,13 @@ declare const __MONITOR_TITLE__: string;
 
 const TARGET: MonitorTarget = __MONITOR_TARGET__;
 const TITLE: string = __MONITOR_TITLE__;
-const LIST_TOOL = TARGET === 'dsh' ? 'dsh_list_runs' : 'codex_list_runs';
-const DETAIL_TOOL = TARGET === 'dsh' ? 'dsh_get_run_detail' : 'codex_get_run_detail';
-const ABORT_TOOL = TARGET === 'dsh' ? 'dsh_abort_run' : 'codex_abort_run';
-const GET_CONFIG_TOOL = TARGET === 'dsh' ? 'dsh_get_config' : 'codex_get_config';
-const SAVE_CONFIG_TOOL = TARGET === 'dsh' ? 'dsh_save_config' : 'codex_save_config';
-const RESET_CONFIG_TOOL = TARGET === 'dsh' ? 'dsh_reset_config' : 'codex_reset_config';
-const CLI_CMD = TARGET === 'dsh' ? 'ask-dsh' : 'ask-codex';
+const LIST_TOOL = `${TARGET}_list_runs`;
+const DETAIL_TOOL = `${TARGET}_get_run_detail`;
+const ABORT_TOOL = `${TARGET}_abort_run`;
+const GET_CONFIG_TOOL = `${TARGET}_get_config`;
+const SAVE_CONFIG_TOOL = `${TARGET}_save_config`;
+const RESET_CONFIG_TOOL = `${TARGET}_reset_config`;
+const CLI_CMD = `ask-${TARGET}`;
 
 const STATUS_LABEL: Record<RunStatus, string> = {
   running: '运行中',
@@ -92,16 +95,21 @@ let settingsLoadSeq = 0;
 let configState: ConfigPayload | null = null;
 let draftWorkModel = '';
 let draftReviewModel = '';
-let draftEffort: CodexEffort = 'high';
+let draftEffort: CodexEffort | WorkbuddyEffort = 'high';
 let draftProvider = '';
 let draftWorkProvider = '';
 let draftReviewProvider = '';
 let dshWorkFilter = '';
 let dshReviewFilter = '';
+let wbWorkFilter = '';
+let wbReviewFilter = '';
 const expandedIds = new Set<string>();
 
 const el = (id: string) => document.getElementById(id)!;
 const shellEl = document.querySelector<HTMLElement>('.shell');
+const statsBar = document.getElementById('statsBar');
+const stCreditsWrap = document.getElementById('stCreditsWrap');
+const stCredits = document.getElementById('stCredits');
 const windowLabel = el('windowLabel');
 const windowSelect = el('windowSelect') as HTMLSelectElement;
 const runSelect = el('runSelect') as HTMLSelectElement;
@@ -420,6 +428,11 @@ function render(): void {
     stCacheRead.textContent = '-';
     stCacheRate.textContent = '-';
     stTotal.textContent = '-';
+    if (TARGET === 'workbuddy' && stCreditsWrap && stCredits) {
+      stCreditsWrap.style.display = '';
+      statsBar?.classList.add('six');
+      stCredits.textContent = '-';
+    }
     btnAbort.disabled = true;
     btnFollowup.disabled = true;
     tabDiff.textContent = '改动对比';
@@ -450,6 +463,19 @@ function render(): void {
   stCacheRead.textContent = fmtNum(s.usage.cacheReadTokens);
   stCacheRate.textContent = s.usage.cacheHitRate == null ? '-' : `${s.usage.cacheHitRate}%`;
   stTotal.textContent = fmtNum(s.usage.totalTokens);
+  if (TARGET === 'workbuddy' && stCreditsWrap && stCredits) {
+    stCreditsWrap.style.display = '';
+    statsBar?.classList.add('six');
+    const c = s.usage.credits;
+    stCredits.textContent =
+      typeof c === 'number' && Number.isFinite(c)
+        ? c === 0
+          ? '0 (免)'
+          : c < 0.01
+            ? c.toFixed(4)
+            : Number(c.toFixed(2)).toString()
+        : '-';
+  }
 
   btnAbort.disabled = isSwitching || s.status !== 'running';
   btnAbort.textContent = abortArmed ? '确认中止?' : '中止任务';
@@ -815,6 +841,10 @@ function syncDraftFromConfig(payload: ConfigPayload): void {
   draftReviewModel = payload.config.reviewModel || '';
   if (TARGET === 'codex') {
     draftEffort = ((payload.config as CodexMonitorConfig).effort || 'high') as CodexEffort;
+  } else if (TARGET === 'workbuddy') {
+    draftEffort = ((payload.config as WorkbuddyMonitorConfig).effort || 'high') as WorkbuddyEffort;
+    wbWorkFilter = '';
+    wbReviewFilter = '';
   } else {
     const dshCfg = payload.config as DshMonitorConfig;
     draftProvider = dshCfg.provider || '';
@@ -823,6 +853,85 @@ function syncDraftFromConfig(payload: ConfigPayload): void {
     dshWorkFilter = '';
     dshReviewFilter = '';
   }
+}
+
+function getWorkbuddyModels(): WorkbuddyModelOption[] {
+  if (configState?.workbuddyModels?.length) return configState.workbuddyModels;
+  return (configState?.suggestedModels ?? []).map((id) => ({ id, name: id }));
+}
+
+function formatCreditsBadge(credits?: string): { text: string; isFree: boolean } {
+  if (!credits) return { text: '', isFree: false };
+  const trimmed = credits.trim();
+  if (!trimmed) return { text: '', isFree: false };
+  if (/^x?0+(?:\.0+)?(?:\s*credits?)?$/i.test(trimmed)) return { text: '免费 (x0.00)', isFree: true };
+  return { text: trimmed.replace(/\s*credits?$/i, ''), isFree: false };
+}
+
+function renderWorkbuddyModelChips(
+  field: 'work' | 'review',
+  currentModel: string,
+  models: WorkbuddyModelOption[],
+  filterText: string,
+  disabled: boolean,
+): string {
+  const q = filterText.trim().toLowerCase();
+  const filtered = q
+    ? models.filter(
+        (m) =>
+          m.id.toLowerCase().includes(q) ||
+          m.name.toLowerCase().includes(q) ||
+          (m.credits || '').toLowerCase().includes(q),
+      )
+    : models;
+  if (filtered.length === 0) {
+    return `<div class="field-hint" data-wb-model-list="${field}" style="padding:4px 2px">${models.length === 0 ? '暂未读取到账号模型，可直接在上方手填模型 ID' : '未匹配到模型，可直接手填或清空筛选'}</div>`;
+  }
+  const trimmed = currentModel.trim();
+  const disAttr = disabled ? ' disabled' : '';
+  return `<div class="dsh-model-list" data-wb-model-list="${field}">${filtered
+    .map((m) => {
+      const active = trimmed === m.id ? ' active' : '';
+      const badge = formatCreditsBadge(m.credits);
+      const subParts = [m.id];
+      if (badge.text) subParts.push(badge.text);
+      return (
+        `<button type="button" class="model-chip${active}" data-pick-field="${field}" data-pick-val="${esc(m.id)}" title="${esc(m.name)} (${esc(m.id)})${m.credits ? ' · ' + esc(m.credits) : ''}"${disAttr}>` +
+        `<span class="model-chip-name">${esc(m.name)}</span>` +
+        `<span class="model-chip-id${badge.isFree ? ' model-chip-free' : ''}">${esc(subParts.join(' · '))}</span>` +
+        `</button>`
+      );
+    })
+    .join('')}</div>`;
+}
+
+function renderWorkbuddyRoleSection(
+  field: 'work' | 'review',
+  title: string,
+  hint: string,
+  selectedModel: string,
+  filterText: string,
+  disabled: boolean,
+): string {
+  const models = getWorkbuddyModels();
+  const disAttr = disabled ? ' disabled' : '';
+  const inputId = field === 'work' ? 'cfgWorkInput' : 'cfgReviewInput';
+  const filterId = field === 'work' ? 'cfgWorkFilter' : 'cfgReviewFilter';
+  return `
+    <div class="cfg-section">
+      <div class="field-label">
+        <span>${esc(title)}</span>
+        <span class="field-hint">${esc(hint)}</span>
+      </div>
+      <input class="text-input" id="${inputId}" type="text" placeholder="输入或从下方点选模型 ID" value="${esc(selectedModel)}"${disAttr} />
+      ${
+        models.length > 5
+          ? `<input class="cfg-filter" id="${filterId}" type="search" placeholder="筛选 WorkBuddy 账号下的 ${models.length} 个模型（可搜 free / hy4 / glm / kimi）..." value="${esc(filterText)}"${disAttr} />`
+          : ''
+      }
+      ${renderWorkbuddyModelChips(field, selectedModel, models, filterText, disabled)}
+    </div>
+  `;
 }
 
 function getDshCatalog(): ProviderCatalogEntry[] {
@@ -949,7 +1058,12 @@ function renderSettingsModal(): void {
   }
   btnSettings.disabled = settingsOpen;
   if (!settingsOpen) return;
-  settingsTitle.textContent = TARGET === 'codex' ? 'Codex 默认模型设置' : 'DSH 默认模型设置';
+  settingsTitle.textContent =
+    TARGET === 'codex'
+      ? 'Codex 默认模型设置'
+      : TARGET === 'workbuddy'
+        ? 'WorkBuddy 默认模型设置'
+        : 'DSH 默认模型设置';
   const formLocked = settingsLoading || settingsSaving || !settingsLoaded;
   btnSaveSettings.disabled = formLocked;
   btnSaveSettings.textContent = settingsSaving ? '保存中…' : '保存并生效';
@@ -973,11 +1087,48 @@ function renderSettingsModal(): void {
   }
 
   const disAttr = settingsSaving ? ' disabled' : '';
-  const configPath = configState.configPath || (TARGET === 'codex' ? '~/.ask-codex/config.json' : '~/.ask-dsh/config.json');
+  const configPath =
+    configState.configPath ||
+    (TARGET === 'codex'
+      ? '~/.ask-codex/config.json'
+      : TARGET === 'workbuddy'
+        ? '~/.ask-workbuddy/config.json'
+        : '~/.ask-dsh/config.json');
   const envHint =
     TARGET === 'codex'
       ? 'CODEX_WORK_MODEL / CODEX_REVIEW_MODEL / SOL_EFFORT'
-      : 'DSH_MODEL / DSH_WORK_MODEL / DSH_REVIEW_MODEL / DSH_PROVIDER';
+      : TARGET === 'workbuddy'
+        ? 'WORKBUDDY_MODEL / WORKBUDDY_WORK_MODEL / WORKBUDDY_REVIEW_MODEL / WORKBUDDY_EFFORT'
+        : 'DSH_MODEL / DSH_WORK_MODEL / DSH_REVIEW_MODEL / DSH_PROVIDER';
+
+  if (TARGET === 'workbuddy') {
+    const wbEfforts: WorkbuddyEffort[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+    settingsBody.innerHTML = `
+      <div class="modal-err${settingsError ? ' show' : ''}" id="cfgErrBox">${esc(settingsError)}</div>
+      ${renderWorkbuddyRoleSection('work', '写代码 / 续聊 / 自检默认模型', 'work / resume / check', draftWorkModel, wbWorkFilter, settingsSaving)}
+      ${renderWorkbuddyRoleSection('review', '终审 / 调研默认模型', 'review / research', draftReviewModel, wbReviewFilter, settingsSaving)}
+      <div class="field">
+        <div class="field-label">
+          <span>思考强度（Reasoning Effort）</span>
+          <span class="field-hint">默认 high</span>
+        </div>
+        <div class="seg-group">
+          ${wbEfforts
+            .map(
+              (ef) =>
+                `<button type="button" class="seg-opt${draftEffort === ef ? ' active' : ''}" data-pick-effort="${ef}"${disAttr}>${ef}</button>`,
+            )
+            .join('')}
+        </div>
+      </div>
+      <div class="modal-note">
+        模型目录实时读取自本机 CodeBuddy 账号缓存（共 ${getWorkbuddyModels().length} 个模型，标绿为 0 积分免费模型）。<br/>
+        配置文件：<span class="mono">${esc(configPath)}</span><br/>
+        保存后对下一单立即生效；若命令显式传了环境变量（<span class="mono">${esc(envHint)}</span>）仍以环境变量优先。
+      </div>
+    `;
+    return;
+  }
 
   if (TARGET === 'dsh') {
     settingsBody.innerHTML = `
@@ -1094,7 +1245,7 @@ async function saveSettingsModal(): Promise<void> {
   renderSettingsModal();
   try {
     const args: Record<string, string> = { workModel, reviewModel };
-    if (TARGET === 'codex') {
+    if (TARGET === 'codex' || TARGET === 'workbuddy') {
       args.effort = draftEffort;
     } else {
       args.workProvider = draftWorkProvider.trim();
@@ -1213,6 +1364,20 @@ settingsBody.addEventListener('input', (ev) => {
     });
   } else if (input.id === 'cfgWorkFilter' || input.id === 'cfgReviewFilter') {
     const field = input.id === 'cfgWorkFilter' ? 'work' : 'review';
+    if (TARGET === 'workbuddy') {
+      if (field === 'work') wbWorkFilter = input.value;
+      else wbReviewFilter = input.value;
+      const listHost = settingsBody.querySelector<HTMLElement>(`[data-wb-model-list="${field}"]`);
+      if (listHost) {
+        const currentVal = field === 'work' ? draftWorkModel : draftReviewModel;
+        const html = renderWorkbuddyModelChips(field, currentVal, getWorkbuddyModels(), input.value, settingsSaving);
+        const wrap = document.createElement('div');
+        wrap.innerHTML = html;
+        const replacement = wrap.firstElementChild;
+        if (replacement) listHost.replaceWith(replacement);
+      }
+      return;
+    }
     if (field === 'work') dshWorkFilter = input.value;
     else dshReviewFilter = input.value;
     const listHost = settingsBody.querySelector<HTMLElement>(`[data-dsh-model-list="${field}"]`);
@@ -1248,7 +1413,7 @@ settingsBody.addEventListener('click', (ev) => {
   }
   const effortBtn = target.closest<HTMLButtonElement>('[data-pick-effort]');
   if (effortBtn) {
-    const ef = effortBtn.dataset.pickEffort as CodexEffort;
+    const ef = effortBtn.dataset.pickEffort as CodexEffort | WorkbuddyEffort;
     if (ef) {
       draftEffort = ef;
       settingsError = '';

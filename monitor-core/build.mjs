@@ -18,6 +18,11 @@ const TARGETS = [
     title: 'Codex 监控',
     outDir: join(PLUGINS_DIR, 'ask-codex', 'dist'),
   },
+  {
+    target: 'workbuddy',
+    title: 'WorkBuddy 监控',
+    outDir: join(PLUGINS_DIR, 'ask-workbuddy', 'dist'),
+  },
 ];
 
 const SERVER_BANNER = `import { createRequire as __createRequire } from 'node:module';

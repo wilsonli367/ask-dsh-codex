@@ -1,4 +1,4 @@
-export type MonitorTarget = 'dsh' | 'codex';
+export type MonitorTarget = 'dsh' | 'codex' | 'workbuddy';
 
 export type RunStatus = 'running' | 'completed' | 'failed' | 'aborted';
 
@@ -61,6 +61,7 @@ export interface UsageSummary {
   totalTokens: number;
   cacheHitRate: number | null;
   steps: number;
+  credits?: number;
 }
 
 export interface RunSummary {
@@ -144,7 +145,21 @@ export interface DshMonitorConfig {
   reviewProvider?: string;
 }
 
-export type MonitorConfig = CodexMonitorConfig | DshMonitorConfig;
+export type WorkbuddyEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface WorkbuddyMonitorConfig {
+  workModel: string;
+  reviewModel: string;
+  effort: WorkbuddyEffort;
+}
+
+export interface WorkbuddyModelOption {
+  id: string;
+  name: string;
+  credits?: string;
+}
+
+export type MonitorConfig = CodexMonitorConfig | DshMonitorConfig | WorkbuddyMonitorConfig;
 
 export interface ConfigPayload {
   target: MonitorTarget;
@@ -157,5 +172,6 @@ export interface ConfigPayload {
     provider: string;
     model: string;
   };
+  workbuddyModels?: WorkbuddyModelOption[];
   configPath: string;
 }
