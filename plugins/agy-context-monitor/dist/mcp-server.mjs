@@ -37618,7 +37618,8 @@ var DEFAULT_SETTINGS = {
     },
     { ...DEFAULT_CODEX_RULE }
   ],
-  codexPricingSyncedAt: null
+  codexPricingSyncedAt: null,
+  usdToCnyRate: 7.2
 };
 function record2(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -37690,7 +37691,8 @@ function normalizeSettings(input2) {
     },
     pricing,
     codexPricing: normalizeCodexPricing(settings.codexPricing),
-    codexPricingSyncedAt: normalizeSyncedAt(settings.codexPricingSyncedAt)
+    codexPricingSyncedAt: normalizeSyncedAt(settings.codexPricingSyncedAt),
+    usdToCnyRate: typeof settings.usdToCnyRate === "number" && Number.isFinite(settings.usdToCnyRate) && settings.usdToCnyRate >= 0.01 && settings.usdToCnyRate <= 100 ? Number(settings.usdToCnyRate.toFixed(4)) : DEFAULT_SETTINGS.usdToCnyRate
   };
 }
 function loadSettings(dataDir) {
@@ -38998,7 +39000,8 @@ var settingsInput = external_exports.object({
     cacheWritePer1M: external_exports.number(),
     outputPer1M: external_exports.number()
   })),
-  codexPricingSyncedAt: external_exports.string().nullable()
+  codexPricingSyncedAt: external_exports.string().nullable(),
+  usdToCnyRate: external_exports.number().optional()
 });
 var DEFAULT_DATA_DIR = join4(homedir2(), ".config", "agy-context-monitor");
 var DEFAULT_PROTECTED_DIRS = [

@@ -81,6 +81,7 @@ export const DEFAULT_SETTINGS: MonitorSettings = {
     { ...DEFAULT_CODEX_RULE },
   ],
   codexPricingSyncedAt: null,
+  usdToCnyRate: 7.2,
 };
 
 function record(value: unknown): Record<string, unknown> {
@@ -165,6 +166,10 @@ export function normalizeSettings(input: unknown): MonitorSettings {
     pricing,
     codexPricing: normalizeCodexPricing(settings.codexPricing),
     codexPricingSyncedAt: normalizeSyncedAt(settings.codexPricingSyncedAt),
+    usdToCnyRate: typeof settings.usdToCnyRate === "number" && Number.isFinite(settings.usdToCnyRate)
+      && settings.usdToCnyRate >= 0.01 && settings.usdToCnyRate <= 100
+      ? Number(settings.usdToCnyRate.toFixed(4))
+      : DEFAULT_SETTINGS.usdToCnyRate,
   };
 }
 

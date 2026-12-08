@@ -505,6 +505,19 @@ body {
   color: var(--text-1);
 }
 
+.ext-dual-hero {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ext-usd-sub {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
 .ext-card-foot {
   margin-top: 4px;
   display: flex;

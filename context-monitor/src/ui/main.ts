@@ -128,6 +128,18 @@ function fmtUsd(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
+function fmtCny(usd: number, rate: number): string {
+  const r = Number.isFinite(rate) && rate > 0 ? rate : 7.2;
+  const cny = usd * r;
+  if (!Number.isFinite(cny) || cny <= 0) return "¥0.00";
+  if (cny < 0.01) return `¥${cny.toFixed(4)}`;
+  return `¥${cny.toFixed(2)}`;
+}
+
+function fmtDualCost(usd: number, rate: number): string {
+  return `${fmtCny(usd, rate)} (${fmtUsd(usd)})`;
+}
+
 function fmtDuration(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -171,6 +183,7 @@ function cloneSettings(s: MonitorSettings): MonitorSettings {
     pricing: s.pricing.map((r) => ({ ...r })),
     codexPricing: s.codexPricing.map((r) => ({ ...r })),
     codexPricingSyncedAt: s.codexPricingSyncedAt,
+    usdToCnyRate: s.usdToCnyRate ?? 7.2,
   };
 }
 
@@ -760,7 +773,7 @@ function fmtExternalStatusBadge(status: string): string {
   return `<span class="badge badge-ok">完成</span>`;
 }
 
-function renderExternalRunRow(run: ExternalRunItem): string {
+function renderExternalRunRow(run: ExternalRunItem, usdToCnyRate: number): string {
   const toolBadge =
     run.tool === "codex"
       ? `<span class="ext-pill ext-pill-codex">Codex</span>`
@@ -769,10 +782,10 @@ function renderExternalRunRow(run: ExternalRunItem): string {
   const shortModel = run.model ? run.model.replace(/^gpt-6\.2-/i, "") : "未知模型";
   const costText =
     run.tool === "dsh"
-      ? "$0.00"
+      ? "¥0.00 ($0.00)"
       : run.unpricedLegacy
         ? "未估费"
-        : fmtUsd(run.estimatedCostUsd);
+        : fmtDualCost(run.estimatedCostUsd, usdToCnyRate);
   const tokenTitle = run.unpricedLegacy
     ? `旧版纯文本日志，仅记录总计 ${fmtExact(run.totalTokens)} tokens（无分项）`
     : `新增输入 ${fmtExact(run.inputTokens)} · 缓存读 ${fmtExact(run.cacheReadTokens)} · 缓存写 ${fmtExact(run.cacheWriteTokens)} · 输出 ${fmtExact(run.outputTokens)}`;
@@ -816,7 +829,7 @@ function renderExternalRunRow(run: ExternalRunItem): string {
   `;
 }
 
-function renderExternalRunsCard(external: ExternalCostSummary): string {
+function renderExternalRunsCard(external: ExternalCostSummary, usdToCnyRate: number): string {
   const runs = external.runs ?? [];
   if (!runs.length) return "";
   const totalCount = external.totalRunsOriginal ?? runs.length;
@@ -841,7 +854,7 @@ function renderExternalRunsCard(external: ExternalCostSummary): string {
         <button type="button" class="btn btn-ghost" data-toggle-ext-runs style="padding:3px 8px;font-size:11.5px">收起明细 ▴</button>
       </div>
       <div class="ext-runs-list">
-        ${runs.map(renderExternalRunRow).join("")}
+        ${runs.map((r) => renderExternalRunRow(r, usdToCnyRate)).join("")}
       </div>
     </div>
   `;
@@ -855,8 +868,10 @@ function renderQuotaAndExternalRow(
     recent7dFallback?: ExternalCostSummary;
     sessionTotals?: { estimatedCostUsd: number; turnCount: number };
     quotaBudget?: { fiveHourBudgetUsd: number; weeklyBudgetUsd: number };
+    usdToCnyRate?: number;
   }
 ): string {
+  const usdToCnyRate = Number.isFinite(options?.usdToCnyRate) && (options?.usdToCnyRate ?? 0) > 0 ? options!.usdToCnyRate! : 7.2;
   const isSessionScope = Boolean(options?.sessionTotals && options?.quotaBudget);
   const fhUsed = isSessionScope ? options!.sessionTotals!.estimatedCostUsd : quota.fiveHour.usedUsd;
   const fhBudget = isSessionScope ? options!.quotaBudget!.fiveHourBudgetUsd : quota.fiveHour.budgetUsd;
@@ -949,23 +964,26 @@ function renderQuotaAndExternalRow(
           <span class="kpi-label">ask-codex &amp; ask-dsh 估费（${escapeHtml(scopeLabel)}）</span>
           ${extBadge}
         </div>
-        <div class="kpi-value">${fmtUsd(external.totalEstimatedCostUsd)}</div>
+        <div class="kpi-value ext-dual-hero">
+          <span>${fmtCny(external.totalEstimatedCostUsd, usdToCnyRate)}</span>
+          <span class="ext-usd-sub">${fmtUsd(external.totalEstimatedCostUsd)}</span>
+        </div>
         <div class="ext-breakdown">
           <div class="ext-row">
             <span class="ext-tag">ask-codex <span class="muted" style="font-weight:400">(${escapeHtml(codexModels)})</span></span>
-            <span class="mono">${fmtUsd(external.codex.estimatedCostUsd)} · ${external.codex.runCount} 次 · ${fmtTokens(external.codex.totalTokens)}</span>
+            <span class="mono">${fmtDualCost(external.codex.estimatedCostUsd, usdToCnyRate)} · ${external.codex.runCount} 次 · ${fmtTokens(external.codex.totalTokens)}</span>
           </div>
           <div class="ext-row">
             <span class="ext-tag">ask-dsh <span class="muted" style="font-weight:400">(WorkBuddy 暂免)</span></span>
-            <span class="mono muted">$0.00 · ${external.dsh.runCount} 次 · ${fmtTokens(external.dsh.totalTokens)}</span>
+            <span class="mono muted">¥0.00 ($0.00) · ${external.dsh.runCount} 次 · ${fmtTokens(external.dsh.totalTokens)}</span>
           </div>
         </div>
         <div class="ext-card-foot">
           <div class="kpi-sub">
             ${
               recent7dFallback
-                ? `全机近 7 天：Codex ${fmtUsd(recent7dFallback.codex.estimatedCostUsd)} (${recent7dFallback.codex.runCount} 次)${escapeHtml(recent7dLegacyNote)} · DSH $0.00 (${recent7dFallback.dsh.runCount} 次)${escapeHtml(legacyNote)}`
-                : `按 MyArtHub 站内实付基础档估算（缓存约省 ${fmtUsd(external.codex.cacheSavingsUsd)}）${escapeHtml(legacyNote)}`
+                ? `全机近 7 天：Codex ${fmtDualCost(recent7dFallback.codex.estimatedCostUsd, usdToCnyRate)} (${recent7dFallback.codex.runCount} 次)${escapeHtml(recent7dLegacyNote)} · DSH ¥0.00 ($0.00) (${recent7dFallback.dsh.runCount} 次)${escapeHtml(legacyNote)}`
+                : `按 MyArtHub 站内实付基础档估算 · 汇率 1:${Number(usdToCnyRate.toFixed(2))}（缓存约省 ${fmtDualCost(external.codex.cacheSavingsUsd, usdToCnyRate)}）${escapeHtml(legacyNote)}`
             }
           </div>
           ${
@@ -976,7 +994,7 @@ function renderQuotaAndExternalRow(
         </div>
       </div>
     </div>
-    ${isSessionScope && state.externalRunsExpanded ? renderExternalRunsCard(external) : ""}
+    ${isSessionScope && state.externalRunsExpanded ? renderExternalRunsCard(external, usdToCnyRate) : ""}
   `;
 }
 
@@ -1152,6 +1170,7 @@ function renderSessionView(data: BootstrapPayload): string {
       recent7dFallback: data.externalRecent7d,
       sessionTotals: t,
       quotaBudget: settings.quota,
+      usdToCnyRate: settings.usdToCnyRate,
     })}
 
     <div class="card">
@@ -1368,7 +1387,8 @@ function renderGlobalView(data: BootstrapPayload): string {
     ${renderQuotaAndExternalRow(
       data.quota,
       g.externalCosts,
-      g.range === "7d" ? "近 7 天" : g.range === "30d" ? "近 30 天" : "全部"
+      g.range === "7d" ? "近 7 天" : g.range === "30d" ? "近 30 天" : "全部",
+      { usdToCnyRate: data.settings.usdToCnyRate }
     )}
 
     <div class="card">
@@ -1522,6 +1542,10 @@ function renderSettingsModal(): string {
               <div class="field">
                 <label>每周（7 天）预算（USD）</label>
                 <input class="num-input" type="number" min="1" step="10" data-qt="weekly" value="${draft.quota.weeklyBudgetUsd}" />
+              </div>
+              <div class="field">
+                <label>美元兑人民币汇率（USD → CNY）</label>
+                <input class="num-input" type="number" min="0.01" max="100" step="0.05" data-qt="usdToCnyRate" value="${draft.usdToCnyRate ?? 7.2}" />
               </div>
             </div>
           </div>
@@ -1900,6 +1924,7 @@ function bindEvents() {
         const key = input.dataset.qt;
         if (key === "fiveHour") state.settingsDraft.quota.fiveHourBudgetUsd = val;
         if (key === "weekly") state.settingsDraft.quota.weeklyBudgetUsd = val;
+        if (key === "usdToCnyRate") state.settingsDraft.usdToCnyRate = Math.min(100, Math.max(0.01, val));
       });
     });
 

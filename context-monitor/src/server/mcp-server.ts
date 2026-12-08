@@ -50,6 +50,7 @@ const settingsInput = z.object({
     outputPer1M: z.number(),
   })),
   codexPricingSyncedAt: z.string().nullable(),
+  usdToCnyRate: z.number().optional(),
 });
 
 interface ServerOptions {

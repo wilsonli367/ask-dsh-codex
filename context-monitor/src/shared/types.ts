@@ -56,6 +56,8 @@ export interface MonitorSettings {
   pricing: ModelPricingRule[];
   codexPricing: CodexPricingRule[];
   codexPricingSyncedAt: string | null;
+  /** USD to CNY exchange rate used for dual-currency display on ask-codex/ask-dsh costs (default 7.2) */
+  usdToCnyRate: number;
 }
 
 export interface QuotaWindowStats {

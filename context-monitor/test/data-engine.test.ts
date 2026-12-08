@@ -1317,7 +1317,7 @@ test("MCP exposes the locked tool schemas, visibility, resource, and structured 
   const saveTool = tools.find(({ name }) => name === "ctx_save_settings");
   const settingsSchema = saveTool?.inputSchema.properties?.settings as { properties: Record<string, unknown> };
   assert.deepEqual(Object.keys(settingsSchema.properties).sort(),
-    ["codexPricing", "codexPricingSyncedAt", "pricing", "quota", "thresholds"]);
+    ["codexPricing", "codexPricingSyncedAt", "pricing", "quota", "thresholds", "usdToCnyRate"]);
 
   const { resources } = await client.listResources();
   assert.equal(resources.length, 1);
