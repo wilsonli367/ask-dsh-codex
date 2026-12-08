@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,6 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { build } from 'esbuild';
 import { defaultAntigravityDir } from '../src/agy-windows.ts';
+import { discoverSuggestions, getConfigPayload, loadConfig, resetConfig, saveConfig } from '../src/config-store.ts';
 import { collectWorkdirDiff } from '../src/git-diff.ts';
 import { fitPayloadUnderLimit } from '../src/payload-limit.ts';
 import { parseCodexEvents, parseDshEvents } from '../src/parsers.ts';
@@ -717,6 +718,422 @@ test('payload limits preserve the selected window, first fifteen windows and pro
   assert.equal(payload.windows[0].title.length, 14_000);
 });
 
+const defaultConfigs = {
+  codex: { workModel: 'gpt-6.2-sol', reviewModel: 'gpt-6.2-astra', effort: 'high' },
+  dsh: { workModel: 'deepseek-v4.1-flash', reviewModel: 'deepseek-v4-pro', provider: '', workProvider: '', reviewProvider: '' },
+};
+
+for (const target of ['codex', 'dsh']) {
+  test(`config-store saves, reads, and resets ${target} configuration`, (t) => {
+    const { root } = fixture(t);
+    const baseDir = join(root, 'monitor');
+    const clientHomeDir = join(root, 'client');
+    const configPath = join(baseDir, 'config.json');
+    const defaults = defaultConfigs[target];
+    const input = {
+      workModel: '  test/work-v1:fast  ',
+      reviewModel: '\ttest/review_v2\n',
+      ...(target === 'codex' ? { effort: 'xhigh' } : { provider: 'test/provider' }),
+    };
+    const config = {
+      ...input,
+      workModel: 'test/work-v1:fast',
+      reviewModel: 'test/review_v2',
+      ...(target === 'dsh' ? { workProvider: input.provider, reviewProvider: input.provider } : {}),
+    };
+    const initial = getConfigPayload(target, baseDir, clientHomeDir);
+    assert.deepEqual(initial.defaults, defaults);
+    assert.deepEqual(initial.config, defaults);
+    assert.equal(initial.target, target);
+    assert.equal(initial.configPath, configPath);
+    assert.deepEqual(resetConfig(target, baseDir, clientHomeDir), initial);
+    assert.throws(() => lstatSync(baseDir), { code: 'ENOENT' });
+
+    assert.deepEqual(saveConfig(target, input, baseDir, clientHomeDir), { ...initial, config });
+    assert.equal(statSync(baseDir).mode & 0o777, 0o700);
+    assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    assert.equal(readFileSync(configPath, 'utf8'), JSON.stringify(config, null, 2) + '\n');
+    assert.deepEqual(loadConfig(target, baseDir), config);
+
+    const originalInode = statSync(configPath).ino;
+    const nextConfig = {
+      ...config,
+      workModel: 'x'.repeat(120),
+      ...(target === 'dsh' ? { provider: '', workProvider: '' } : {}),
+    };
+    saveConfig(target, nextConfig, baseDir, clientHomeDir);
+    assert.notEqual(statSync(configPath).ino, originalInode);
+    assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    assert.deepEqual(loadConfig(target, baseDir), nextConfig);
+    assert.deepEqual(readdirSync(baseDir), ['config.json']);
+
+    assert.deepEqual(resetConfig(target, baseDir, clientHomeDir), initial);
+    assert.throws(() => lstatSync(configPath), { code: 'ENOENT' });
+    assert.deepEqual(loadConfig(target, baseDir), defaults);
+  });
+
+  test(`config-store falls back safely for invalid ${target} config files and fields`, (t) => {
+    const { root, baseDir } = fixture(t);
+    const configPath = join(baseDir, 'config.json');
+    const defaults = defaultConfigs[target];
+    const mixed = {
+      workModel: 'valid/work', reviewModel: 'bad;review',
+      ...(target === 'codex' ? { effort: 'ultra' } : { provider: 'bad\nprovider' }),
+    };
+    writeFileSync(configPath, JSON.stringify(mixed));
+    assert.deepEqual(loadConfig(target, baseDir), { ...defaults, workModel: mixed.workModel });
+    const json = JSON.stringify(mixed);
+    const maxSize = json.padEnd(32768);
+    writeFileSync(configPath, maxSize);
+    assert.equal(loadConfig(target, baseDir).workModel, mixed.workModel);
+    for (const raw of ['{broken', 'null', JSON.stringify({ ...mixed, padding: '界'.repeat(11000) })]) {
+      writeFileSync(configPath, raw);
+      assert.deepEqual(loadConfig(target, baseDir), defaults);
+      assert.equal(readFileSync(configPath, 'utf8'), raw);
+    }
+
+    rmSync(configPath);
+    mkdirSync(configPath);
+    assert.deepEqual(loadConfig(target, baseDir), defaults);
+    assert.throws(() => resetConfig(target, baseDir, join(root, 'client')), /普通文件/);
+    assert.ok(statSync(configPath).isDirectory());
+    assert.throws(() => saveConfig(target, defaults, baseDir, join(root, 'client')), /普通文件/);
+    assert.deepEqual(readdirSync(baseDir).sort(), ['config.json', 'runs']);
+  });
+}
+
+test('config-store rejects values outside the Bash whitelists', (t) => {
+  const { root } = fixture(t);
+  const baseDir = join(root, 'monitor');
+  const clientHomeDir = join(root, 'client');
+  for (const invalid of ['has space', 'bad;arg', 'two\nlines', 'bad`command`', '/leading', 'a'.repeat(121)]) {
+    for (const target of ['codex', 'dsh']) {
+      const defaults = defaultConfigs[target];
+      assert.throws(() => saveConfig(target, { ...defaults, workModel: invalid }, baseDir, clientHomeDir), /工作模型/);
+      assert.throws(() => saveConfig(target, { ...defaults, reviewModel: invalid }, baseDir, clientHomeDir), /审查模型/);
+    }
+    assert.throws(() => saveConfig('dsh', { ...defaultConfigs.dsh, provider: invalid }, baseDir, clientHomeDir), /服务商/);
+  }
+  assert.throws(() => saveConfig('codex', { ...defaultConfigs.codex, workModel: ' \t' }, baseDir, clientHomeDir), /工作模型/);
+  assert.throws(() => saveConfig('dsh', { ...defaultConfigs.dsh, provider: '  ' }, baseDir, clientHomeDir), /服务商/);
+  for (const effort of ['ultra', 'High', 'high\n', undefined]) {
+    assert.throws(() => saveConfig('codex', { ...defaultConfigs.codex, effort }, baseDir, clientHomeDir), /推理强度/);
+  }
+  assert.throws(() => lstatSync(baseDir), { code: 'ENOENT' });
+});
+
+test('DSH config stores independent providers and reads legacy and partially invalid configs', (t) => {
+  const { root, baseDir } = fixture(t);
+  const clientHomeDir = join(root, 'client');
+  const configPath = join(baseDir, 'config.json');
+  const models = { workModel: 'work/model', reviewModel: 'review/model' };
+  const input = { ...models, provider: 'legacy', workProvider: 'workbuddy-global', reviewProvider: 'deepseek-official' };
+  const config = { ...input, provider: input.workProvider };
+  assert.deepEqual(saveConfig('dsh', input, baseDir, clientHomeDir).config, config);
+  assert.deepEqual(loadConfig('dsh', baseDir), config);
+
+  for (const [field, message] of [['workProvider', /工作服务商/], ['reviewProvider', /审查服务商/]]) {
+    for (const invalid of ['bad provider', 'a'.repeat(121), null, 42]) {
+      assert.throws(() => saveConfig('dsh', { ...input, [field]: invalid }, baseDir, clientHomeDir), message);
+    }
+  }
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), config);
+
+  const legacy = { ...models, provider: 'legacy' };
+  writeFileSync(configPath, JSON.stringify(legacy));
+  assert.deepEqual(loadConfig('dsh', baseDir), { ...legacy, workProvider: 'legacy', reviewProvider: 'legacy' });
+  assert.deepEqual(saveConfig('dsh', { ...legacy, workProvider: '' }, baseDir, clientHomeDir).config, {
+    ...models, provider: '', workProvider: '', reviewProvider: 'legacy',
+  });
+
+  writeFileSync(configPath, JSON.stringify({ ...legacy, workProvider: 'bad provider', reviewProvider: 'valid-review' }));
+  assert.deepEqual(loadConfig('dsh', baseDir), { ...models, provider: '', workProvider: '', reviewProvider: 'valid-review' });
+  writeFileSync(configPath, JSON.stringify({ ...legacy, workProvider: 'valid-work', reviewProvider: 42 }));
+  assert.deepEqual(loadConfig('dsh', baseDir), { ...models, provider: 'valid-work', workProvider: 'valid-work', reviewProvider: '' });
+});
+
+test('config-store rejects symlink writes and preserves the links on read and reset', (t) => {
+  const { root, baseDir } = fixture(t);
+  const clientHomeDir = join(root, 'client');
+  const outside = join(root, 'outside');
+  const outsideConfig = join(outside, 'config.json');
+  const raw = JSON.stringify({ ...defaultConfigs.codex, workModel: 'outside/model' });
+  mkdirSync(outside);
+  writeFileSync(outsideConfig, raw);
+  const configPath = join(baseDir, 'config.json');
+  symlinkSync(outsideConfig, configPath);
+  const linkedDir = join(root, 'linked-monitor');
+  symlinkSync(outside, linkedDir, 'dir');
+
+  for (const directory of [baseDir, linkedDir + '/']) {
+    assert.deepEqual(loadConfig('codex', directory), defaultConfigs.codex);
+    assert.throws(() => saveConfig('codex', defaultConfigs.codex, directory, clientHomeDir), /配置文件|配置目录/);
+    assert.throws(() => resetConfig('codex', directory, clientHomeDir), /配置文件|配置目录/);
+  }
+  assert.ok(lstatSync(configPath).isSymbolicLink());
+  assert.ok(lstatSync(linkedDir).isSymbolicLink());
+  assert.equal(readFileSync(outsideConfig, 'utf8'), raw);
+  assert.deepEqual(readdirSync(outside), ['config.json']);
+
+  rmSync(configPath);
+  symlinkSync(join(outside, 'missing.json'), configPath);
+  assert.throws(() => saveConfig('dsh', defaultConfigs.dsh, baseDir, clientHomeDir), /符号链接/);
+  assert.throws(() => resetConfig('dsh', baseDir, clientHomeDir), /符号链接/);
+  assert.ok(lstatSync(configPath).isSymbolicLink());
+  assert.deepEqual(readdirSync(baseDir).sort(), ['config.json', 'runs']);
+
+  // Protected native dirs (direct, nested, or reached via an ancestor symlink) must reject both save and reset.
+  mkdirSync(clientHomeDir, { recursive: true });
+  const nativeConfig = join(clientHomeDir, 'config.json');
+  writeFileSync(nativeConfig, '{"keep":true}');
+  const nestedReal = join(clientHomeDir, 'sub');
+  mkdirSync(nestedReal);
+  const parentLink = join(root, 'parent-link');
+  symlinkSync(clientHomeDir, parentLink, 'dir');
+  for (const forbidden of [clientHomeDir, nestedReal, join(parentLink, 'sub'), join(parentLink, 'new-child')]) {
+    assert.throws(() => saveConfig('dsh', defaultConfigs.dsh, forbidden, clientHomeDir), /受保护/);
+    assert.throws(() => resetConfig('dsh', forbidden, clientHomeDir), /受保护/);
+  }
+  assert.equal(readFileSync(nativeConfig, 'utf8'), '{"keep":true}');
+});
+
+test('config-store discovers safe Codex and DSH suggestions in source order without writes', (t) => {
+  const { root, baseDir } = fixture(t);
+  const codexHome = join(root, 'codex-client');
+  const dshHome = join(root, 'dsh-client');
+  const desktop = join(dshHome, 'profiles', 'desktop');
+  mkdirSync(codexHome);
+  mkdirSync(desktop, { recursive: true });
+
+  const cacheModels = Array.from({ length: 19 }, (_, index) => `cache-${index}`);
+  const sources = [
+    [join(codexHome, 'cc-switch-model-catalog.json'), JSON.stringify({ models: [
+      { slug: 'gpt-6.2-sol' }, { slug: 'catalog/slug' }, { id: 'catalog:id' },
+      { slug: 'bad;slug', id: 'catalog:fallback' }, { slug: 'bad name' }, null,
+    ] })],
+    [join(codexHome, 'models_cache.json'), JSON.stringify({ models: [
+      { slug: 'catalog/slug' }, ...cacheModels.map((slug) => ({ slug })), { slug: 'cache-over-limit' },
+    ] })],
+    [join(codexHome, 'config.toml'), 'model = "local/codex" # active\r\nmodel = "bad;model"\r\nmodel = "catalog/slug"\r\n'],
+    [join(desktop, 'cordis.patch.yml'), [
+      '- id: unrelated', '  config:', '    model: ignored-model', '    provider: ignored-provider',
+      '- id: agent-default-model', '  config:', '    model: "local/dsh" # active',
+      "    provider: 'local-provider'", '    nested:', '      model: bad;model',
+      '- id: unrelated-after', '  config:', '    model: ignored-after',
+    ].join('\n')],
+  ];
+  for (const [path, contents] of sources) writeFileSync(path, contents);
+  const originalTimes = sources.map(([path]) => statSync(path).mtimeMs);
+  const originalClientTrees = [codexHome, dshHome].map((path) => readdirSync(path, { recursive: true }).sort());
+  writeRun(baseDir, 'a-codex', { model: 'history/codex' });
+  writeRun(baseDir, 'b-codex', { model: 'local/codex' });
+  writeRun(baseDir, 'a-dsh', { target: 'dsh', model: 'history/dsh', provider: 'history-provider' });
+  writeRun(baseDir, 'b-dsh', { target: 'dsh', model: 'history/dsh', provider: 'local-provider' });
+  writeRun(baseDir, 'c-dsh', { target: 'dsh', model: 'bad\nmodel', provider: 'bad`provider`' });
+  writeFileSync(join(baseDir, 'runs', 'invalid.meta.json'), '{broken');
+  const runsBefore = readdirSync(join(baseDir, 'runs')).sort();
+
+  assert.deepEqual(discoverSuggestions('codex', baseDir, codexHome), {
+    suggestedModels: [
+      'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.2-sol-sale', 'gpt-6.2-astra-sale',
+      'catalog/slug', 'catalog:id', 'catalog:fallback', ...cacheModels, 'local/codex', 'history/codex',
+    ],
+  });
+  const dsh = discoverSuggestions('dsh', baseDir, dshHome);
+  assert.deepEqual(dsh.suggestedModels, ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'deepseek-flash', 'history/dsh']);
+  assert.deepEqual(dsh.suggestedProviders, ['workbuddy', 'deepseek-official', 'history-provider', 'local-provider']);
+  assert.deepEqual(dsh.desktopDefault, { provider: 'local-provider', model: 'local/dsh' });
+  assert.deepEqual(dsh.providerCatalog.slice(-2), [
+    { id: 'history-provider', displayName: 'history-provider', models: [{ id: 'history/dsh', name: 'history/dsh' }] },
+    { id: 'local-provider', displayName: 'local-provider', models: [{ id: 'history/dsh', name: 'history/dsh' }] },
+  ]);
+  assert.deepEqual([codexHome, dshHome].map((path) => readdirSync(path, { recursive: true }).sort()), originalClientTrees);
+  for (const [index, [path, contents]] of sources.entries()) {
+    assert.equal(readFileSync(path, 'utf8'), contents);
+    assert.equal(statSync(path).mtimeMs, originalTimes[index]);
+  }
+  assert.deepEqual(readdirSync(baseDir), ['runs']);
+  assert.deepEqual(readdirSync(join(baseDir, 'runs')).sort(), runsBefore);
+});
+
+test('DSH desktop catalog reads direct models, custom providers and history in source order', (t) => {
+  const { root, baseDir } = fixture(t);
+  const clientHomeDir = join(root, 'dsh-client');
+  const patchPath = join(clientHomeDir, 'profiles', 'desktop', 'cordis.patch.yml');
+  mkdirSync(dirname(patchPath), { recursive: true });
+  const displayName = 'A'.repeat(125);
+  const modelName = 'B'.repeat(125);
+  const patch = `- id: agent-default-model
+  config:
+    nested:
+      provider: ignored-provider
+      model: ignored-model
+    provider: 'qwen-token-plan'
+    model: "qwen3.8-max" # current
+- id: dsh-connect-workbuddy
+  config:
+    regions:
+      cn:
+        enabled: true
+        lastCatalog:
+          - id: hy4std
+            promos:
+              - id: ignored-promo
+                name: Promo
+            name: "  Hy4  "
+          - id: deepseek-v4.1-flash
+            details:
+              name: Ignored nested name
+          - id: hy4std
+            name: Ignored duplicate name
+          - id: invalid;model
+      global:
+        enabled: true
+        lastCatalog:
+          - id: 'gpt-6.2-sol'
+            name: '  GPT-6.2 Sol  ' # comment
+- id: llm-pi-ai
+  config:
+    providers:
+      qwen-token-plan:
+        displayName: "  阿里云百炼  "
+        apiKey: fixture-api-key
+        models:
+          - id: qwen3.8-max
+            name: Qwen3.8 Max
+            token: fixture-token
+      moonshotai-cn:
+        models:
+          - id: kimi-k2.6
+      xai:
+        displayName: ${displayName}
+        secret: fixture-secret
+        models:
+          - id: grok-4.7
+            name: ${modelName}
+      invalid;provider:
+        models:
+          - id: ignored-model
+- id: llm-deepseek
+  config:
+    models:
+      - id: deepseek-flash
+        name: DeepSeek Flash
+- id: llm-deepseek-account
+  config:
+    models:
+      - id: deepseek-flash
+        name: Ignored duplicate
+      - id: deepseek-v4-pro
+        name: DeepSeek V4 Pro
+`;
+  writeFileSync(patchPath, patch);
+  writeRun(baseDir, 'a-history', { target: 'dsh', provider: 'qwen-token-plan', model: 'qwen3.8-max' });
+  writeRun(baseDir, 'b-history', { target: 'dsh', provider: 'workbuddy', model: 'history/work' });
+  writeRun(baseDir, 'c-history', { target: 'dsh', provider: 'run-provider', model: 'history/review' });
+  writeRun(baseDir, 'd-history', { target: 'dsh', provider: 'bad provider', model: 'history/unassigned' });
+  writeRun(baseDir, 'e-history', { target: 'dsh', provider: 'empty-provider', model: 'bad model' });
+  writeRun(baseDir, 'f-history', { target: 'codex', provider: 'codex-only', model: 'codex/model' });
+
+  const payload = getConfigPayload('dsh', baseDir, clientHomeDir);
+  assert.deepEqual(payload.desktopDefault, { provider: 'qwen-token-plan', model: 'qwen3.8-max' });
+  assert.deepEqual(payload.providerCatalog, [
+    {
+      id: 'workbuddy',
+      displayName: 'WorkBuddy (CN)',
+      models: [
+        { id: 'hy4std', name: 'Hy4' },
+        { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' },
+        { id: 'history/work', name: 'history/work' },
+      ],
+    },
+    {
+      id: 'workbuddy-global', displayName: 'WorkBuddy Global',
+      models: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }],
+    },
+    { id: 'qwen-token-plan', displayName: '阿里云百炼', models: [{ id: 'qwen3.8-max', name: 'Qwen3.8 Max' }] },
+    { id: 'moonshotai-cn', displayName: 'moonshotai-cn', models: [{ id: 'kimi-k2.6', name: 'kimi-k2.6' }] },
+    { id: 'xai', displayName: displayName.slice(0, 120), models: [{ id: 'grok-4.7', name: modelName.slice(0, 120) }] },
+    {
+      id: 'deepseek-official',
+      displayName: 'DeepSeek 官方',
+      models: [
+        { id: 'deepseek-flash', name: 'DeepSeek Flash' },
+        { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' },
+      ],
+    },
+    { id: 'run-provider', displayName: 'run-provider', models: [{ id: 'history/review', name: 'history/review' }] },
+    { id: 'empty-provider', displayName: 'empty-provider', models: [] },
+  ]);
+  assert.deepEqual(payload.suggestedProviders, payload.providerCatalog.map(({ id }) => id));
+  assert.deepEqual(payload.suggestedModels, [
+    'deepseek-v4.1-flash', 'deepseek-v4-pro', 'deepseek-flash', 'hy4std', 'history/work', 'gpt-6.2-sol',
+    'qwen3.8-max', 'kimi-k2.6', 'grok-4.7', 'history/review', 'history/unassigned',
+  ]);
+  assert.doesNotMatch(JSON.stringify(payload), /fixture-(?:api-key|token|secret)/);
+  assert.equal(readFileSync(patchPath, 'utf8'), patch);
+});
+
+test('DSH desktop catalog skips disabled regions and uses fallbacks for empty sources', (t) => {
+  const { root, baseDir } = fixture(t);
+  const clientHomeDir = join(root, 'dsh-client');
+  const patchPath = join(clientHomeDir, 'profiles', 'desktop', 'cordis.patch.yml');
+  mkdirSync(dirname(patchPath), { recursive: true });
+  const missing = getConfigPayload('dsh', baseDir, clientHomeDir);
+  assert.deepEqual(missing.providerCatalog, [
+    {
+      id: 'workbuddy', displayName: 'WorkBuddy (CN)',
+      models: [
+        { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' },
+        { id: 'deepseek-v4-pro', name: 'deepseek-v4-pro' },
+      ],
+    },
+    {
+      id: 'deepseek-official', displayName: 'DeepSeek 官方',
+      models: [
+        { id: 'deepseek-flash', name: 'deepseek-flash' },
+        { id: 'deepseek-v4-pro', name: 'deepseek-v4-pro' },
+      ],
+    },
+  ]);
+  writeFileSync(patchPath, `- id: dsh-connect-workbuddy
+  config:
+    regions:
+      cn:
+        lastCatalog:
+          - name: Name First Model
+            id: name-first-model
+      global:
+        lastCatalog:
+          - id: disabled-model
+        enabled: false
+- id: llm-deepseek
+  config:
+    models: []
+- id: agent-default-model
+  config:
+    provider: "invalid provider"
+    model: valid-model
+`);
+  const parsed = getConfigPayload('dsh', baseDir, clientHomeDir);
+  assert.deepEqual(parsed.providerCatalog.find((p) => p.id === 'workbuddy')?.models, [
+    { id: 'name-first-model', name: 'Name First Model' },
+  ]);
+  assert.equal(parsed.providerCatalog.some((p) => p.id === 'workbuddy-global'), false);
+
+  writeFileSync(patchPath, `- id: dsh-connect-workbuddy
+  config:
+    regions:
+      cn:
+        enabled: false
+        lastCatalog:
+          - id: cn-disabled
+`);
+  const cnDisabled = getConfigPayload('dsh', baseDir, clientHomeDir);
+  assert.equal(cnDisabled.providerCatalog.some((p) => p.id === 'workbuddy'), false);
+  assert.equal(cnDisabled.providerCatalog.some((p) => p.id === 'deepseek-official'), true);
+});
+
 for (const cfg of [
   {
     target: 'dsh',
@@ -733,6 +1150,23 @@ for (const cfg of [
 ]) {
   test(`MCP stdio handshake & resource check for ${cfg.target}`, async (t) => {
     const { root, baseDir, antigravityDir } = windowFixture(t);
+    const clientHomeDir = join(root, 'client');
+    mkdirSync(clientHomeDir);
+    if (cfg.target === 'dsh') {
+      const patchPath = join(clientHomeDir, 'profiles', 'desktop', 'cordis.patch.yml');
+      mkdirSync(dirname(patchPath), { recursive: true });
+      writeFileSync(patchPath, `- id: llm-pi-ai
+  config:
+    providers:
+      stdio-provider:
+        models:
+          - id: stdio/work
+- id: agent-default-model
+  config:
+    provider: stdio-provider
+    model: stdio/work
+`);
+    }
     const serverPath = join(root, 'mcp-server.mjs');
     const htmlPath = join(root, 'monitor.html');
     const [, ui] = await Promise.all([
@@ -755,6 +1189,8 @@ for (const cfg of [
         ASK_CODEX_HOME: baseDir,
         ASK_DSH_HOME: baseDir,
         ASK_MONITOR_HTML: htmlPath,
+        CODEX_HOME: clientHomeDir,
+        DSH_HOME: clientHomeDir,
       },
     });
     const client = new Client({ name: 'test-client', version: '1.0.0' });
@@ -783,12 +1219,67 @@ for (const cfg of [
       assert.equal(callRes.structuredContent?.explicitWindow, false);
       assert.equal(callRes.structuredContent?.activeWindowId, 'A');
 
+      const call = async (name, args) => {
+        const result = await client.callTool({ name, arguments: args });
+        assert.equal(result.isError ?? false, false, JSON.stringify(result.content));
+        return result.structuredContent;
+      };
+      const getConfigTool = `${cfg.target}_get_config`;
+      const saveConfigTool = `${cfg.target}_save_config`;
+      const resetConfigTool = `${cfg.target}_reset_config`;
+      for (const name of [getConfigTool, saveConfigTool, resetConfigTool]) {
+        const tool = toolsRes.tools.find((entry) => entry.name === name);
+        assert.deepEqual(tool?._meta?.ui?.visibility, ['app'], name);
+      }
+
+      const configPath = join(baseDir, 'config.json');
+      const initial = await call(getConfigTool);
+      assert.equal(initial.target, cfg.target);
+      assert.equal(initial.configPath, configPath);
+      assert.deepEqual(initial.defaults, defaultConfigs[cfg.target]);
+      assert.deepEqual(initial.config, initial.defaults);
+      assert.ok(initial.suggestedModels.includes(initial.defaults.workModel));
+      if (cfg.target === 'dsh') {
+        assert.deepEqual(initial.suggestedProviders, ['stdio-provider', 'workbuddy', 'deepseek-official']);
+        assert.deepEqual(initial.providerCatalog[0], {
+          id: 'stdio-provider', displayName: 'stdio-provider', models: [{ id: 'stdio/work', name: 'stdio/work' }],
+        });
+        assert.deepEqual(initial.desktopDefault, { provider: 'stdio-provider', model: 'stdio/work' });
+      } else {
+        assert.equal('providerCatalog' in initial, false);
+        assert.equal('desktopDefault' in initial, false);
+      }
+
+      const input = {
+        workModel: 'stdio/work', reviewModel: 'stdio/review',
+        ...(cfg.target === 'codex' ? { effort: 'low' } : { workProvider: 'stdio-provider', reviewProvider: 'deepseek-official' }),
+      };
+      const config = cfg.target === 'dsh' ? { ...input, provider: input.workProvider } : input;
+      assert.deepEqual(await call(saveConfigTool, input), { ok: true, ...initial, config });
+      assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), config);
+      assert.deepEqual(await call(getConfigTool, {}), { ...initial, config });
+      const refused = await client.callTool({
+        name: saveConfigTool, arguments: { ...config, workModel: 'bad;model' },
+      });
+      assert.equal(refused.isError, true);
+      assert.match(refused.content[0].text, /工作模型/);
+      const wrongType = await client.callTool({
+        name: saveConfigTool, arguments: { ...config, workModel: 42 },
+      });
+      assert.equal(wrongType.isError, true);
+      assert.match(wrongType.content[0].text, /工作模型必须是字符串/);
+      assert.deepEqual(await call(getConfigTool), { ...initial, config });
+      assert.deepEqual(await call(resetConfigTool), { ok: true, ...initial });
+      assert.throws(() => lstatSync(configPath), { code: 'ENOENT' });
+      assert.deepEqual(await call(getConfigTool), initial);
+
+      symlinkSync(htmlPath, configPath);
+      const failedWrite = await client.callTool({ name: saveConfigTool, arguments: config });
+      assert.equal(failedWrite.isError, true);
+      assert.match(failedWrite.content[0].text, /符号链接/);
+      assert.deepEqual(await call(getConfigTool), initial);
+
       if (cfg.target === 'codex') {
-        const call = async (name, args) => {
-          const result = await client.callTool({ name, arguments: args });
-          assert.equal(result.isError ?? false, false, JSON.stringify(result.content));
-          return result.structuredContent;
-        };
         const byWindow = await call(cfg.openTool, { conversationId: 'agent-A' });
         assert.equal(byWindow.explicitWindow, true);
         assert.equal(byWindow.activeWindowId, 'A');

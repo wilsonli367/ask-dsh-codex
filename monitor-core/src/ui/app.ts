@@ -6,8 +6,14 @@ import {
 import { z } from 'zod';
 import {
   ALL_WINDOWS_ID,
+  type CodexEffort,
+  type CodexMonitorConfig,
+  type ConfigPayload,
+  type DshMonitorConfig,
   type MonitorPayload,
   type MonitorTarget,
+  type ProviderCatalogEntry,
+  type ProviderModelOption,
   type RunDetail,
   type RunStatus,
   type RunSummary,
@@ -23,6 +29,9 @@ const TITLE: string = __MONITOR_TITLE__;
 const LIST_TOOL = TARGET === 'dsh' ? 'dsh_list_runs' : 'codex_list_runs';
 const DETAIL_TOOL = TARGET === 'dsh' ? 'dsh_get_run_detail' : 'codex_get_run_detail';
 const ABORT_TOOL = TARGET === 'dsh' ? 'dsh_abort_run' : 'codex_abort_run';
+const GET_CONFIG_TOOL = TARGET === 'dsh' ? 'dsh_get_config' : 'codex_get_config';
+const SAVE_CONFIG_TOOL = TARGET === 'dsh' ? 'dsh_save_config' : 'codex_save_config';
+const RESET_CONFIG_TOOL = TARGET === 'dsh' ? 'dsh_reset_config' : 'codex_reset_config';
 const CLI_CMD = TARGET === 'dsh' ? 'ask-dsh' : 'ask-codex';
 
 const STATUS_LABEL: Record<RunStatus, string> = {
@@ -70,11 +79,30 @@ let pollTimer: number | null = null;
 let tickTimer: number | null = null;
 let copiedResetTimer: number | null = null;
 let copiedRunId = '';
+let noticeTimer: number | null = null;
+let noticeTone: 'warn' | 'ok' = 'warn';
 let followupDraftRunId = '';
 let inFlight = false;
+let settingsOpen = false;
+let settingsLoading = false;
+let settingsLoaded = false;
+let settingsSaving = false;
+let settingsError = '';
+let settingsLoadSeq = 0;
+let configState: ConfigPayload | null = null;
+let draftWorkModel = '';
+let draftReviewModel = '';
+let draftEffort: CodexEffort = 'high';
+let draftProvider = '';
+let draftWorkProvider = '';
+let draftReviewProvider = '';
+let dshWorkFilter = '';
+let dshReviewFilter = '';
 const expandedIds = new Set<string>();
 
 const el = (id: string) => document.getElementById(id)!;
+const shellEl = document.querySelector<HTMLElement>('.shell');
+const windowLabel = el('windowLabel');
 const windowSelect = el('windowSelect') as HTMLSelectElement;
 const runSelect = el('runSelect') as HTMLSelectElement;
 const statusBadge = el('statusBadge');
@@ -91,8 +119,16 @@ const stTotal = el('stTotal');
 const tabStream = el('tabStream');
 const tabDiff = el('tabDiff');
 const btnRefresh = el('btnRefresh') as HTMLButtonElement;
+const btnSettings = el('btnSettings') as HTMLButtonElement;
 const btnAbort = el('btnAbort') as HTMLButtonElement;
 const btnFollowup = el('btnFollowup') as HTMLButtonElement;
+const settingsModal = el('settingsModal');
+const settingsTitle = el('settingsTitle');
+const settingsBody = el('settingsBody');
+const btnCloseSettings = el('btnCloseSettings') as HTMLButtonElement;
+const btnCancelSettings = el('btnCancelSettings') as HTMLButtonElement;
+const btnResetSettings = el('btnResetSettings') as HTMLButtonElement;
+const btnSaveSettings = el('btnSaveSettings') as HTMLButtonElement;
 const followupBar = el('followupBar');
 const followupInput = el('followupInput') as HTMLInputElement;
 const btnSendFollowup = el('btnSendFollowup') as HTMLButtonElement;
@@ -125,14 +161,31 @@ function fmtElapsed(ms: number): string {
   return `${m}m ${s}s`;
 }
 
-function showNotice(msg: string): void {
+function showNotice(msg: string, tone: 'warn' | 'ok' = 'warn', autoHideMs = 0): void {
+  if (noticeTimer !== null) {
+    window.clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
   if (!msg) {
-    noticeBar.classList.remove('show');
+    noticeTone = 'warn';
+    noticeBar.classList.remove('show', 'ok');
     noticeBar.textContent = '';
     return;
   }
+  noticeTone = tone;
   noticeBar.textContent = msg;
+  noticeBar.classList.toggle('ok', tone === 'ok');
   noticeBar.classList.add('show');
+  if (autoHideMs > 0) {
+    noticeTimer = window.setTimeout(() => {
+      noticeTimer = null;
+      showNotice('');
+    }, autoHideMs);
+  }
+}
+
+function clearWarnNotice(): void {
+  if (noticeTone === 'warn') showNotice('');
 }
 
 function projName(workdir: string): string {
@@ -192,6 +245,21 @@ function currentWindowTitle(): string {
 }
 
 function renderWindowOptions(): void {
+  const showSelector = initializedSurface && isGlobalSurface;
+  windowSelect.classList.toggle('hidden', !showSelector);
+  windowLabel.classList.toggle('hidden', showSelector);
+
+  if (!showSelector) {
+    const title = currentWindowTitle();
+    const count = runs.length;
+    const labelText = lockedWindowId && lockedWindowId !== ALL_WINDOWS_ID
+      ? `${title}${count > 0 ? ` (${count}单)` : ''}`
+      : '当前会话';
+    windowLabel.textContent = labelText;
+    windowLabel.title = `已锁定本会话：${title}`;
+    return;
+  }
+
   if (windowSelectBusy) return;
   const effectiveWin = lockedWindowId || ALL_WINDOWS_ID;
   const sig =
@@ -354,7 +422,9 @@ function render(): void {
     const emptyMsg = isSwitching
       ? '<div class="empty">正在加载任务详情...</div>'
       : isScopedWindow
-        ? `<div class="empty">当前主窗口「${esc(currentWindowTitle())}」暂无 ${esc(TITLE)} 派单记录。<br/>在本窗口派一次 ${esc(CLI_CMD)} 会自动实时出现，也可在顶部切到「全部窗口」。</div>`
+        ? isGlobalSurface
+          ? `<div class="empty">当前主窗口「${esc(currentWindowTitle())}」暂无 ${esc(TITLE)} 派单记录。<br/>在本窗口派一次 ${esc(CLI_CMD)} 会自动实时出现，也可在顶部切到「全部窗口」。</div>`
+          : `<div class="empty">当前会话「${esc(currentWindowTitle())}」暂无 ${esc(TITLE)} 派单记录。<br/>在本会话派一次 ${esc(CLI_CMD)} 会自动实时出现。</div>`
         : `<div class="empty">还没有 ${esc(TITLE)} 运行记录。<br/>用 ${esc(CLI_CMD)} 派一次活就会在这里实时出现。</div>`;
     setBodyHtml(emptyMsg);
     return;
@@ -608,7 +678,7 @@ async function fetchDetail(explicitRunId?: string, force = false): Promise<void>
     if (requestedWindowId && lockedWindowId && requestedWindowId !== lockedWindowId) return;
     if (explicitRunId && explicitRunId !== selectedRunId) return;
     isSwitching = false;
-    showNotice('');
+    clearWarnNotice();
     applyPayload(incoming, false);
   } catch (err: unknown) {
     if (seq === fetchSeq) {
@@ -660,6 +730,7 @@ windowSelect.addEventListener('keydown', (ev) => {
 });
 windowSelect.addEventListener('change', () => {
   clearWindowSelectBusy();
+  if (!isGlobalSurface) return;
   const nextWindowId = windowSelect.value || ALL_WINDOWS_ID;
   if (nextWindowId === lockedWindowId) return;
   lockedWindowId = nextWindowId;
@@ -733,10 +804,456 @@ tabDiff.addEventListener('click', () => {
   render();
 });
 
+function syncDraftFromConfig(payload: ConfigPayload): void {
+  configState = payload;
+  draftWorkModel = payload.config.workModel || '';
+  draftReviewModel = payload.config.reviewModel || '';
+  if (TARGET === 'codex') {
+    draftEffort = ((payload.config as CodexMonitorConfig).effort || 'high') as CodexEffort;
+  } else {
+    const dshCfg = payload.config as DshMonitorConfig;
+    draftProvider = dshCfg.provider || '';
+    draftWorkProvider = dshCfg.workProvider ?? dshCfg.provider ?? '';
+    draftReviewProvider = dshCfg.reviewProvider ?? dshCfg.provider ?? '';
+    dshWorkFilter = '';
+    dshReviewFilter = '';
+  }
+}
+
+function getDshCatalog(): ProviderCatalogEntry[] {
+  return configState?.providerCatalog ?? [];
+}
+
+function resolveDshProviderEntry(selectedProvider: string): ProviderCatalogEntry | undefined {
+  const catalog = getDshCatalog();
+  const effectiveId = selectedProvider.trim() || configState?.desktopDefault?.provider || '';
+  if (effectiveId) {
+    return catalog.find((p) => p.id === effectiveId);
+  }
+  return catalog[0];
+}
+
+function renderDshModelChips(
+  field: 'work' | 'review',
+  currentModel: string,
+  models: ProviderModelOption[],
+  filterText: string,
+  disabled: boolean,
+): string {
+  const q = filterText.trim().toLowerCase();
+  const filtered = q
+    ? models.filter((m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q))
+    : models;
+  if (filtered.length === 0) {
+    return `<div class="field-hint" data-dsh-model-list="${field}" style="padding:4px 2px">${models.length === 0 ? '该提供商暂无预设模型，可直接在上方手填模型 ID' : '未匹配到模型，可直接手填或清空筛选'}</div>`;
+  }
+  const trimmed = currentModel.trim();
+  const disAttr = disabled ? ' disabled' : '';
+  return `<div class="dsh-model-list" data-dsh-model-list="${field}">${filtered
+    .map((m) => {
+      const active = trimmed === m.id ? ' active' : '';
+      const sameLabel = m.name.trim().toLowerCase() === m.id.toLowerCase();
+      return (
+        `<button type="button" class="model-chip${active}" data-pick-field="${field}" data-pick-val="${esc(m.id)}" title="${esc(m.name)} (${esc(m.id)})"${disAttr}>` +
+        `<span class="model-chip-name">${esc(m.name)}</span>` +
+        (sameLabel ? '' : `<span class="model-chip-id">${esc(m.id)}</span>`) +
+        `</button>`
+      );
+    })
+    .join('')}</div>`;
+}
+
+function renderDshRoleSection(
+  field: 'work' | 'review',
+  title: string,
+  hint: string,
+  selectedProvider: string,
+  selectedModel: string,
+  filterText: string,
+  disabled: boolean,
+): string {
+  const catalog = getDshCatalog();
+  const disAttr = disabled ? ' disabled' : '';
+  const desktopProvId = configState?.desktopDefault?.provider || '';
+  const desktopProvEntry = desktopProvId ? catalog.find((p) => p.id === desktopProvId) : undefined;
+  const autoLabel = desktopProvEntry
+    ? `自动跟随 DSH 桌面端（当前: ${desktopProvEntry.displayName}）`
+    : desktopProvId
+      ? `自动跟随 DSH 桌面端（当前: ${desktopProvId}）`
+      : '自动跟随 DSH 桌面端';
+
+  const hasCustomProvider =
+    Boolean(selectedProvider.trim()) && !catalog.some((p) => p.id === selectedProvider.trim());
+  const provOptions = [
+    `<option value=""${selectedProvider.trim() === '' ? ' selected' : ''}>${esc(autoLabel)}</option>`,
+    ...catalog.map((p) => {
+      const label =
+        p.displayName && p.displayName !== p.id
+          ? `${p.displayName} (${p.id}) · ${p.models.length}个模型`
+          : `${p.id} · ${p.models.length}个模型`;
+      return `<option value="${esc(p.id)}"${selectedProvider.trim() === p.id ? ' selected' : ''}>${esc(label)}</option>`;
+    }),
+    ...(hasCustomProvider
+      ? [
+          `<option value="${esc(selectedProvider.trim())}" selected>${esc(selectedProvider.trim())}（自定义）</option>`,
+        ]
+      : []),
+  ].join('');
+
+  const activeEntry = resolveDshProviderEntry(selectedProvider);
+  const models = activeEntry?.models ?? [];
+  const inputId = field === 'work' ? 'cfgWorkInput' : 'cfgReviewInput';
+  const filterId = field === 'work' ? 'cfgWorkFilter' : 'cfgReviewFilter';
+
+  return `
+    <div class="cfg-section">
+      <div class="field-label">
+        <span>${esc(title)}</span>
+        <span class="field-hint">${esc(hint)}</span>
+      </div>
+      <select class="cfg-select" data-dsh-provider="${field}" aria-label="${esc(title)}提供商"${disAttr}>
+        ${provOptions}
+      </select>
+      <input class="text-input" id="${inputId}" type="text" placeholder="输入或从下方点选模型 ID" value="${esc(selectedModel)}"${disAttr} />
+      ${
+        models.length > 8
+          ? `<input class="cfg-filter" id="${filterId}" type="search" placeholder="筛选 ${esc(activeEntry?.displayName || activeEntry?.id || '')} 下的 ${models.length} 个模型..." value="${esc(filterText)}"${disAttr} />`
+          : ''
+      }
+      ${renderDshModelChips(field, selectedModel, models, filterText, disabled)}
+    </div>
+  `;
+}
+
+function renderModelChips(field: 'work' | 'review', current: string, suggestions: string[], disabled: boolean): string {
+  if (!suggestions.length) return '';
+  const trimmed = current.trim();
+  const disAttr = disabled ? ' disabled' : '';
+  return `<div class="chip-list">${suggestions
+    .map((m) => {
+      const active = trimmed === m ? ' active' : '';
+      return `<button type="button" class="chip${active}" data-pick-field="${field}" data-pick-val="${esc(m)}"${disAttr}>${esc(m)}</button>`;
+    })
+    .join('')}</div>`;
+}
+
+function renderSettingsModal(): void {
+  settingsModal.classList.toggle('open', settingsOpen);
+  if (shellEl) {
+    (shellEl as HTMLElement & { inert: boolean }).inert = settingsOpen;
+  }
+  btnSettings.disabled = settingsOpen;
+  if (!settingsOpen) return;
+  settingsTitle.textContent = TARGET === 'codex' ? 'Codex 默认模型设置' : 'DSH 默认模型设置';
+  const formLocked = settingsLoading || settingsSaving || !settingsLoaded;
+  btnSaveSettings.disabled = formLocked;
+  btnSaveSettings.textContent = settingsSaving ? '保存中…' : '保存并生效';
+  btnResetSettings.disabled = formLocked;
+  btnCloseSettings.disabled = settingsSaving;
+  btnCancelSettings.disabled = settingsSaving;
+
+  if (settingsLoading) {
+    settingsBody.innerHTML = '<div class="empty" style="margin:12px auto">正在读取最新配置与候选模型...</div>';
+    return;
+  }
+
+  if (!settingsLoaded || !configState) {
+    settingsBody.innerHTML = `
+      <div class="modal-err show" id="cfgErrBox">${esc(settingsError || '读取配置失败')}</div>
+      <div style="text-align:center;padding:8px 0">
+        <button class="btn primary" type="button" data-retry-config>重新读取配置</button>
+      </div>
+    `;
+    return;
+  }
+
+  const disAttr = settingsSaving ? ' disabled' : '';
+  const configPath = configState.configPath || (TARGET === 'codex' ? '~/.ask-codex/config.json' : '~/.ask-dsh/config.json');
+  const envHint =
+    TARGET === 'codex'
+      ? 'CODEX_WORK_MODEL / CODEX_REVIEW_MODEL / SOL_EFFORT'
+      : 'DSH_MODEL / DSH_WORK_MODEL / DSH_REVIEW_MODEL / DSH_PROVIDER';
+
+  if (TARGET === 'dsh') {
+    settingsBody.innerHTML = `
+      <div class="modal-err${settingsError ? ' show' : ''}" id="cfgErrBox">${esc(settingsError)}</div>
+      ${renderDshRoleSection('work', '写代码 / 续聊 / 调研默认模型', 'work / resume / research / check', draftWorkProvider, draftWorkModel, dshWorkFilter, settingsSaving)}
+      ${renderDshRoleSection('review', '终审默认模型', 'review', draftReviewProvider, draftReviewModel, dshReviewFilter, settingsSaving)}
+      <div class="modal-note">
+        模型目录实时读取自本机 DSH 桌面配置（共 ${getDshCatalog().length} 个提供商）。<br/>
+        配置文件：<span class="mono">${esc(configPath)}</span><br/>
+        保存后对下一单立即生效；若命令显式传了环境变量（<span class="mono">${esc(envHint)}</span>）仍以环境变量优先。
+      </div>
+    `;
+    return;
+  }
+
+  const suggestions = configState.suggestedModels ?? [];
+  const efforts: CodexEffort[] = ['low', 'medium', 'high', 'xhigh'];
+  settingsBody.innerHTML = `
+    <div class="modal-err${settingsError ? ' show' : ''}" id="cfgErrBox">${esc(settingsError)}</div>
+    <div class="field">
+      <div class="field-label">
+        <span>写代码 / 续聊默认模型</span>
+        <span class="field-hint">work / resume / check</span>
+      </div>
+      <input class="text-input" id="cfgWorkInput" type="text" placeholder="输入或点选模型名" value="${esc(draftWorkModel)}"${disAttr} />
+      ${renderModelChips('work', draftWorkModel, suggestions, settingsSaving)}
+    </div>
+    <div class="field">
+      <div class="field-label">
+        <span>终审 / 调研默认模型</span>
+        <span class="field-hint">review / research</span>
+      </div>
+      <input class="text-input" id="cfgReviewInput" type="text" placeholder="输入或点选模型名" value="${esc(draftReviewModel)}"${disAttr} />
+      ${renderModelChips('review', draftReviewModel, suggestions, settingsSaving)}
+    </div>
+    <div class="field">
+      <div class="field-label">
+        <span>推理强度（Reasoning Effort）</span>
+        <span class="field-hint">默认 high</span>
+      </div>
+      <div class="seg-group">
+        ${efforts
+          .map(
+            (ef) =>
+              `<button type="button" class="seg-opt${draftEffort === ef ? ' active' : ''}" data-pick-effort="${ef}"${disAttr}>${ef}</button>`,
+          )
+          .join('')}
+      </div>
+    </div>
+    <div class="modal-note">
+      配置文件：<span class="mono">${esc(configPath)}</span><br/>
+      保存后对下一单立即生效；若命令显式传了环境变量（<span class="mono">${esc(envHint)}</span>）仍以环境变量优先。
+    </div>
+  `;
+}
+
+async function openSettingsModal(): Promise<void> {
+  const seq = ++settingsLoadSeq;
+  settingsOpen = true;
+  settingsLoading = true;
+  settingsLoaded = false;
+  settingsError = '';
+  renderSettingsModal();
+  btnCloseSettings.focus();
+  try {
+    const res = await app.callServerTool({
+      name: GET_CONFIG_TOOL,
+      arguments: {},
+    });
+    if (seq !== settingsLoadSeq || !settingsOpen) return;
+    const sc = res.structuredContent as ConfigPayload | undefined;
+    if (res.isError || !sc?.config) {
+      const text = (res.content?.[0] as { text?: string } | undefined)?.text || '读取配置失败';
+      settingsError = text;
+      settingsLoaded = false;
+    } else {
+      syncDraftFromConfig(sc);
+      settingsLoaded = true;
+    }
+  } catch (err: unknown) {
+    if (seq !== settingsLoadSeq || !settingsOpen) return;
+    settingsError = `读取配置失败：${(err as Error)?.message || '未知错误'}`;
+    settingsLoaded = false;
+  } finally {
+    if (seq === settingsLoadSeq) {
+      settingsLoading = false;
+      renderSettingsModal();
+    }
+  }
+}
+
+function closeSettingsModal(): void {
+  if (settingsSaving) return;
+  settingsLoadSeq++;
+  settingsOpen = false;
+  settingsLoading = false;
+  settingsLoaded = false;
+  settingsError = '';
+  renderSettingsModal();
+  btnSettings.focus();
+}
+
+async function saveSettingsModal(): Promise<void> {
+  if (settingsSaving || settingsLoading || !settingsLoaded) return;
+  const workModel = draftWorkModel.trim();
+  const reviewModel = draftReviewModel.trim();
+  if (!workModel || !reviewModel) {
+    settingsError = '默认模型名称不能为空';
+    renderSettingsModal();
+    return;
+  }
+  settingsSaving = true;
+  settingsError = '';
+  renderSettingsModal();
+  try {
+    const args: Record<string, string> = { workModel, reviewModel };
+    if (TARGET === 'codex') {
+      args.effort = draftEffort;
+    } else {
+      args.workProvider = draftWorkProvider.trim();
+      args.reviewProvider = draftReviewProvider.trim();
+      args.provider = draftWorkProvider.trim();
+    }
+    const res = await app.callServerTool({
+      name: SAVE_CONFIG_TOOL,
+      arguments: args,
+    });
+    const sc = res.structuredContent as (ConfigPayload & { ok?: boolean }) | undefined;
+    if (res.isError || !sc?.config) {
+      const text = (res.content?.[0] as { text?: string } | undefined)?.text || '保存配置失败';
+      settingsError = text;
+      return;
+    }
+    syncDraftFromConfig(sc);
+    settingsOpen = false;
+    settingsLoaded = false;
+    showNotice('默认模型设置已保存，下一单生效', 'ok', 2800);
+    window.setTimeout(() => {
+      if (!settingsOpen) btnSettings.focus();
+    }, 0);
+  } catch (err: unknown) {
+    settingsError = `保存失败：${(err as Error)?.message || '未知错误'}`;
+  } finally {
+    settingsSaving = false;
+    renderSettingsModal();
+  }
+}
+
+async function resetSettingsModal(): Promise<void> {
+  if (settingsSaving || settingsLoading || !settingsLoaded) return;
+  settingsSaving = true;
+  settingsError = '';
+  renderSettingsModal();
+  try {
+    const res = await app.callServerTool({
+      name: RESET_CONFIG_TOOL,
+      arguments: {},
+    });
+    const sc = res.structuredContent as (ConfigPayload & { ok?: boolean }) | undefined;
+    if (res.isError || !sc?.config) {
+      const text = (res.content?.[0] as { text?: string } | undefined)?.text || '恢复默认失败';
+      settingsError = text;
+      return;
+    }
+    syncDraftFromConfig(sc);
+    showNotice('已恢复默认模型配置，下一单生效', 'ok', 2800);
+  } catch (err: unknown) {
+    settingsError = `恢复默认失败：${(err as Error)?.message || '未知错误'}`;
+  } finally {
+    settingsSaving = false;
+    renderSettingsModal();
+  }
+}
+
 btnRefresh.addEventListener('click', () => void fetchDetail());
+btnSettings.addEventListener('click', () => {
+  if (settingsOpen || settingsSaving) return;
+  void openSettingsModal();
+});
+btnCloseSettings.addEventListener('click', closeSettingsModal);
+btnCancelSettings.addEventListener('click', closeSettingsModal);
+btnSaveSettings.addEventListener('click', () => void saveSettingsModal());
+btnResetSettings.addEventListener('click', () => void resetSettingsModal());
+
+settingsModal.addEventListener('click', (ev) => {
+  if (ev.target === settingsModal) closeSettingsModal();
+});
+
+window.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && settingsOpen) {
+    closeSettingsModal();
+  }
+});
+
+settingsBody.addEventListener('change', (ev) => {
+  if (settingsLoading || settingsSaving || !settingsLoaded) return;
+  const select = ev.target as HTMLSelectElement;
+  const role = select.dataset?.dshProvider;
+  if (role === 'work' || role === 'review') {
+    const nextProvider = select.value;
+    if (role === 'work') {
+      draftWorkProvider = nextProvider;
+      dshWorkFilter = '';
+      const entry = resolveDshProviderEntry(nextProvider);
+      if (entry && entry.models.length > 0 && !entry.models.some((m) => m.id === draftWorkModel.trim())) {
+        draftWorkModel = entry.models[0].id;
+      }
+    } else {
+      draftReviewProvider = nextProvider;
+      dshReviewFilter = '';
+      const entry = resolveDshProviderEntry(nextProvider);
+      if (entry && entry.models.length > 0 && !entry.models.some((m) => m.id === draftReviewModel.trim())) {
+        draftReviewModel = entry.models[0].id;
+      }
+    }
+    settingsError = '';
+    renderSettingsModal();
+  }
+});
+
+settingsBody.addEventListener('input', (ev) => {
+  if (settingsLoading || settingsSaving || !settingsLoaded) return;
+  const input = ev.target as HTMLInputElement;
+  if (input.id === 'cfgWorkInput') {
+    draftWorkModel = input.value;
+    settingsBody.querySelectorAll<HTMLButtonElement>('[data-pick-field="work"]').forEach((btn) => {
+      btn.classList.toggle('active', (btn.dataset.pickVal || '') === draftWorkModel.trim());
+    });
+  } else if (input.id === 'cfgReviewInput') {
+    draftReviewModel = input.value;
+    settingsBody.querySelectorAll<HTMLButtonElement>('[data-pick-field="review"]').forEach((btn) => {
+      btn.classList.toggle('active', (btn.dataset.pickVal || '') === draftReviewModel.trim());
+    });
+  } else if (input.id === 'cfgWorkFilter' || input.id === 'cfgReviewFilter') {
+    const field = input.id === 'cfgWorkFilter' ? 'work' : 'review';
+    if (field === 'work') dshWorkFilter = input.value;
+    else dshReviewFilter = input.value;
+    const listHost = settingsBody.querySelector<HTMLElement>(`[data-dsh-model-list="${field}"]`);
+    const entry = resolveDshProviderEntry(field === 'work' ? draftWorkProvider : draftReviewProvider);
+    if (listHost && entry) {
+      const currentVal = field === 'work' ? draftWorkModel : draftReviewModel;
+      const html = renderDshModelChips(field, currentVal, entry.models, input.value, settingsSaving);
+      const wrap = document.createElement('div');
+      wrap.innerHTML = html;
+      const replacement = wrap.firstElementChild;
+      if (replacement) listHost.replaceWith(replacement);
+    }
+  }
+});
+
+settingsBody.addEventListener('click', (ev) => {
+  const target = ev.target as HTMLElement;
+  if (target.closest('[data-retry-config]')) {
+    if (!settingsLoading && !settingsSaving) void openSettingsModal();
+    return;
+  }
+  if (settingsLoading || settingsSaving || !settingsLoaded) return;
+  const pickBtn = target.closest<HTMLButtonElement>('[data-pick-field]');
+  if (pickBtn) {
+    const field = pickBtn.dataset.pickField;
+    const val = pickBtn.dataset.pickVal ?? '';
+    if (field === 'work') draftWorkModel = val;
+    else if (field === 'review') draftReviewModel = val;
+    else if (field === 'provider') draftProvider = val;
+    settingsError = '';
+    renderSettingsModal();
+    return;
+  }
+  const effortBtn = target.closest<HTMLButtonElement>('[data-pick-effort]');
+  if (effortBtn) {
+    const ef = effortBtn.dataset.pickEffort as CodexEffort;
+    if (ef) {
+      draftEffort = ef;
+      settingsError = '';
+      renderSettingsModal();
+    }
+  }
+});
 
 btnAbort.addEventListener('click', async () => {
-  if (!detail || detail.summary.status !== 'running') return;
+  if (settingsOpen || !detail || detail.summary.status !== 'running') return;
   if (!abortArmed) {
     abortArmed = true;
     render();
@@ -780,6 +1297,7 @@ btnCancelFollowup.addEventListener('click', () => {
 
 btnSendFollowup.addEventListener('click', async () => {
   if (
+    settingsOpen ||
     isSwitching ||
     !detail?.summary.sessionId ||
     detail.summary.runId !== selectedRunId ||

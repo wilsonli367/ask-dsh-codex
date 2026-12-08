@@ -116,3 +116,46 @@ export interface MonitorPayload {
   activeWindowId: string;
   explicitWindow?: boolean;
 }
+
+export type CodexEffort = 'low' | 'medium' | 'high' | 'xhigh';
+
+export interface CodexMonitorConfig {
+  workModel: string;
+  reviewModel: string;
+  effort: CodexEffort;
+}
+
+export interface ProviderModelOption {
+  id: string;
+  name: string;
+}
+
+export interface ProviderCatalogEntry {
+  id: string;
+  displayName: string;
+  models: ProviderModelOption[];
+}
+
+export interface DshMonitorConfig {
+  workModel: string;
+  reviewModel: string;
+  provider: string;
+  workProvider?: string;
+  reviewProvider?: string;
+}
+
+export type MonitorConfig = CodexMonitorConfig | DshMonitorConfig;
+
+export interface ConfigPayload {
+  target: MonitorTarget;
+  config: MonitorConfig;
+  defaults: MonitorConfig;
+  suggestedModels: string[];
+  suggestedProviders?: string[];
+  providerCatalog?: ProviderCatalogEntry[];
+  desktopDefault?: {
+    provider: string;
+    model: string;
+  };
+  configPath: string;
+}

@@ -93,13 +93,14 @@ build_runtime_patch() {
   local base_patch="$1"
   local out_patch="$2"
   local mode_default_model="${3:-}"
+  local config_provider="${4:-}"
   local dsh_home="${DSH_HOME:-$HOME/.dsh}"
   local desktop_patch="$dsh_home/profiles/desktop/cordis.patch.yml"
   local wb_entry="$dsh_home/profiles/desktop/node_modules/dsh-connect-workbuddy/lib/index.js"
 
   "$NODE_BIN" -e '
     const fs = require("fs");
-    const [basePatchPath, outPatchPath, desktopPatchPath, wbEntryPath, modeDefaultModel] = process.argv.slice(1);
+    const [basePatchPath, outPatchPath, desktopPatchPath, wbEntryPath, modeDefaultModel, configProvider] = process.argv.slice(1);
     const out = [fs.readFileSync(basePatchPath, "utf8").trimEnd()];
     let desktopProvider = "";
     let desktopModel = "";
@@ -111,10 +112,23 @@ build_runtime_patch() {
 
       const modelBlock = blocks.find((b) => /^- id:\s*agent-default-model\b/.test(b));
       if (modelBlock) {
-        const pm = modelBlock.match(/^\s+provider:\s*(.+)$/m);
-        const mm = modelBlock.match(/^\s+model:\s*(.+)$/m);
-        if (pm) desktopProvider = pm[1].trim().replace(/^["\x27]|["\x27]$/g, "");
-        if (mm) desktopModel = mm[1].trim().replace(/^["\x27]|["\x27]$/g, "");
+        const lines = modelBlock.split(/\r?\n/);
+        const cfgIdx = lines.findIndex((l) => /^  config:\s*(?:#.*)?$/.test(l));
+        if (cfgIdx !== -1) {
+          let fieldIndent = -1;
+          for (const line of lines.slice(cfgIdx + 1)) {
+            if (/^\s*(?:#.*)?$/.test(line)) continue;
+            const indent = line.search(/\S/);
+            if (indent <= 2) break;
+            if (fieldIndent === -1) fieldIndent = indent;
+            if (indent !== fieldIndent) continue;
+            const pm = /^provider:\s*(.+)$/.exec(line.slice(indent));
+            const mm = /^model:\s*(.+)$/.exec(line.slice(indent));
+            const unquote = (s) => s.replace(/(?:^|\s+)#.*$/, "").trim().replace(/^["\x27]|["\x27]$/g, "");
+            if (pm && !desktopProvider) desktopProvider = unquote(pm[1]);
+            if (mm && !desktopModel) desktopModel = unquote(mm[1]);
+          }
+        }
       }
 
       const wbBlock = blocks.find((b) => /^- id:\s*dsh-connect-workbuddy\b/.test(b));
@@ -131,17 +145,25 @@ build_runtime_patch() {
           }
         }
       }
+
+      for (const passthroughId of ["llm-pi-ai", "llm-deepseek", "llm-deepseek-account"]) {
+        const blk = blocks.find((b) => new RegExp("^- id:\\s*" + passthroughId + "\\b").test(b));
+        if (blk && blk.trim()) {
+          out.push(blk.trimEnd());
+        }
+      }
     }
 
     const envProvider = (process.env.DSH_PROVIDER || "").trim();
+    const cfgProvider = (configProvider || "").trim();
     const envModel = (process.env.DSH_MODEL || "").trim();
-    let finalProvider = envProvider || desktopProvider || (hasWorkbuddy ? "workbuddy" : "deepseek-official");
+    let finalProvider = envProvider || cfgProvider || desktopProvider || (hasWorkbuddy ? "workbuddy" : "deepseek-official");
     let chosenRoleModel = modeDefaultModel;
     if (!hasWorkbuddy && chosenRoleModel === "deepseek-v4.1-flash") {
       chosenRoleModel = "";
     }
     const finalModel = envModel || chosenRoleModel || desktopModel || "deepseek-flash";
-    if (!envProvider && envModel === "deepseek-flash") {
+    if (!envProvider && !cfgProvider && envModel === "deepseek-flash") {
       finalProvider = "deepseek-official";
     }
 
@@ -152,7 +174,7 @@ build_runtime_patch() {
 
     fs.writeFileSync(outPatchPath, out.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
     process.stdout.write(finalProvider + "\n" + finalModel + "\n");
-  ' "$base_patch" "$out_patch" "$desktop_patch" "$wb_entry" "$mode_default_model"
+  ' "$base_patch" "$out_patch" "$desktop_patch" "$wb_entry" "$mode_default_model" "$config_provider"
 }
 
 write_run_meta() {
@@ -252,14 +274,49 @@ run() {  # run <名字> <记录权限模式|空> <工作目录> <展示提示词
     : >"$patch_tmp"
   )
 
-  local mode_default_model="${DSH_WORK_MODEL:-deepseek-v4.1-flash}"
-  [ "$name" = "review" ] && mode_default_model="${DSH_REVIEW_MODEL:-deepseek-v4-pro}"
+  local cfg_work="" cfg_review="" cfg_work_provider="" cfg_review_provider=""
+  if [ -f "$LOG_DIR/config.json" ] && [ ! -L "$LOG_DIR/config.json" ]; then
+    {
+      IFS= read -r cfg_work || true
+      IFS= read -r cfg_review || true
+      IFS= read -r cfg_work_provider || true
+      IFS= read -r cfg_review_provider || true
+    } < <("$NODE_BIN" -e '
+      const fs = require("fs");
+      const SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
+      let work = "", review = "", workProv = "", reviewProv = "";
+      try {
+        const st = fs.lstatSync(process.argv[1]);
+        if (st.isFile() && st.size <= 32768) {
+          const raw = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          if (raw && typeof raw === "object") {
+            const pick = (v) => (typeof v === "string" && SAFE_RE.test(v.trim()) ? v.trim() : "");
+            work = pick(raw.workModel);
+            review = pick(raw.reviewModel);
+            const legacyProv = pick(raw.provider);
+            const hasWorkProv = Object.prototype.hasOwnProperty.call(raw, "workProvider");
+            const hasReviewProv = Object.prototype.hasOwnProperty.call(raw, "reviewProvider");
+            workProv = hasWorkProv ? pick(raw.workProvider) : legacyProv;
+            reviewProv = hasReviewProv ? pick(raw.reviewProvider) : legacyProv;
+          }
+        }
+      } catch {}
+      process.stdout.write([work, review, workProv, reviewProv].join("\n") + "\n");
+    ' "$LOG_DIR/config.json" 2>/dev/null || true)
+  fi
+
+  local mode_default_model="${DSH_WORK_MODEL:-${cfg_work:-deepseek-v4.1-flash}}"
+  local mode_config_provider="$cfg_work_provider"
+  if [ "$name" = "review" ]; then
+    mode_default_model="${DSH_REVIEW_MODEL:-${cfg_review:-deepseek-v4-pro}}"
+    mode_config_provider="$cfg_review_provider"
+  fi
 
   local runtime_provider="" runtime_model=""
   {
     IFS= read -r runtime_provider
     IFS= read -r runtime_model
-  } < <(build_runtime_patch "$PATCH" "$patch_tmp" "$mode_default_model")
+  } < <(build_runtime_patch "$PATCH" "$patch_tmp" "$mode_default_model" "$mode_config_provider")
 
   local started_at
   started_at="$("$NODE_BIN" -e 'process.stdout.write(String(Date.now()))')"

@@ -14,9 +14,6 @@ NODE_BIN="$(command -v node || true)"
 APP_NODE="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/bin/node"
 [ -n "$NODE_BIN" ] || NODE_BIN="$APP_NODE"
 
-WORK="${CODEX_WORK_MODEL:-gpt-6.2-sol}"
-REVIEW="${CODEX_REVIEW_MODEL:-gpt-6.2-astra}"
-EFFORT="model_reasoning_effort=\"${SOL_EFFORT:-high}\""
 LOG_DIR="${ASK_CODEX_HOME:-$HOME/.ask-codex}"
 RUNS_DIR="$LOG_DIR/runs"
 (
@@ -24,6 +21,42 @@ RUNS_DIR="$LOG_DIR/runs"
   mkdir -p "$LOG_DIR" "$RUNS_DIR"
 )
 chmod 700 "$LOG_DIR" "$RUNS_DIR"
+
+CFG_WORK=""
+CFG_REVIEW=""
+CFG_EFFORT=""
+if [ -x "$NODE_BIN" ] && [ -f "$LOG_DIR/config.json" ] && [ ! -L "$LOG_DIR/config.json" ]; then
+  {
+    IFS= read -r CFG_WORK || true
+    IFS= read -r CFG_REVIEW || true
+    IFS= read -r CFG_EFFORT || true
+  } < <("$NODE_BIN" -e '
+    const fs = require("fs");
+    const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
+    const EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
+    let work = "", review = "", effort = "";
+    try {
+      const st = fs.lstatSync(process.argv[1]);
+      if (st.isFile() && st.size <= 32768) {
+        const raw = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        if (raw && typeof raw === "object") {
+          const w = typeof raw.workModel === "string" ? raw.workModel.trim() : "";
+          const r = typeof raw.reviewModel === "string" ? raw.reviewModel.trim() : "";
+          const e = typeof raw.effort === "string" ? raw.effort.trim().toLowerCase() : "";
+          if (MODEL_RE.test(w)) work = w;
+          if (MODEL_RE.test(r)) review = r;
+          if (EFFORTS.has(e)) effort = e;
+        }
+      }
+    } catch {}
+    process.stdout.write([work, review, effort].join("\n") + "\n");
+  ' "$LOG_DIR/config.json" 2>/dev/null || true)
+fi
+
+WORK="${CODEX_WORK_MODEL:-${CFG_WORK:-gpt-6.2-sol}}"
+REVIEW="${CODEX_REVIEW_MODEL:-${CFG_REVIEW:-gpt-6.2-astra}}"
+EFFORT_VAL="${SOL_EFFORT:-${CFG_EFFORT:-high}}"
+EFFORT="model_reasoning_effort=\"$EFFORT_VAL\""
 TS_PREFIX="$(date +%Y%m%d-%H%M%S)"
 LOG="$LOG_DIR/$TS_PREFIX"
 
@@ -222,14 +255,14 @@ case "${1:-}" in
       { echo "Codex 未登录: 打开 ChatGPT 桌面版登录"; exit 1; }
     tmp_dir="$(mktemp -d)"
     rc=0
-    run check "$tmp_dir" "$WORK" "只回复这一句: GPT 已接通" exec --json -m $WORK -c 'model_reasoning_effort="low"' -s read-only \
+    run check "$tmp_dir" "$WORK" "只回复这一句: GPT 已接通" exec --json -m "$WORK" -c 'model_reasoning_effort="low"' -s read-only \
       --skip-git-repo-check -C "$tmp_dir" "只回复这一句: GPT 已接通" || rc=$?
     rm -rf "$tmp_dir"
     exit "$rc" ;;
   --resume)
     need $# 4
     workdir="$(resolve_dir "$3")"
-    run resume "$workdir" "$WORK" "$4" exec resume --json "$2" -m $WORK -c "$EFFORT" \
+    run resume "$workdir" "$WORK" "$4" exec resume --json "$2" -m "$WORK" -c "$EFFORT" \
       -c 'sandbox_mode="workspace-write"' "$4 $RULES" ;;
   --review)
     need $# 2
@@ -240,7 +273,7 @@ case "${1:-}" in
     fi
     review_prompt="$REVIEW_ASK"
     [ -n "${3:-}" ] && review_prompt="${3}"$'\n\n'"$REVIEW_ASK"
-    run review "$workdir" "$REVIEW" "$review_prompt" exec --json -m $REVIEW -c "$EFFORT" -s read-only -C . \
+    run review "$workdir" "$REVIEW" "$review_prompt" exec --json -m "$REVIEW" -c "$EFFORT" -s read-only -C . \
       "$REVIEW_ASK ${3:-}" ;;
   --image)
     echo "ask-codex 已停用出图，生图请仅使用反重力自带生图能力" >&2
@@ -248,13 +281,13 @@ case "${1:-}" in
   --research)
     need $# 3
     workdir="$(resolve_dir "$2")"
-    run research "$workdir" "$REVIEW" "$3" exec --json -m $REVIEW -s workspace-write --skip-git-repo-check -C "$workdir" \
+    run research "$workdir" "$REVIEW" "$3" exec --json -m "$REVIEW" -s workspace-write --skip-git-repo-check -C "$workdir" \
       "上网查资料回答问题: 多个来源互相核对, 结论附网址, 查不到就直说。
 中文交回, 先写结论。问题: $3" ;;
   -*|"") echo "参数不对, 用法见脚本开头" >&2; exit 2 ;;
   *)
     need $# 2
     workdir="$(resolve_dir "$1")"
-    run work "$workdir" "$WORK" "$2" exec --json -m $WORK -c "$EFFORT" -s workspace-write \
+    run work "$workdir" "$WORK" "$2" exec --json -m "$WORK" -c "$EFFORT" -s workspace-write \
       --skip-git-repo-check -C "$workdir" "$2 $RULES" ;;
 esac

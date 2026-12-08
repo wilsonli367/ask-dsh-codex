@@ -12026,11 +12026,11 @@ var require_codegen = __commonJS({
         const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
         return `${varKind} ${this.name}${rhs};` + _n;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         if (!names[this.name.str])
           return;
         if (this.rhs)
-          this.rhs = optimizeExpr(this.rhs, names, constants);
+          this.rhs = optimizeExpr(this.rhs, names, constants2);
         return this;
       }
       get names() {
@@ -12047,10 +12047,10 @@ var require_codegen = __commonJS({
       render({ _n }) {
         return `${this.lhs} = ${this.rhs};` + _n;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects)
           return;
-        this.rhs = optimizeExpr(this.rhs, names, constants);
+        this.rhs = optimizeExpr(this.rhs, names, constants2);
         return this;
       }
       get names() {
@@ -12111,8 +12111,8 @@ var require_codegen = __commonJS({
       optimizeNodes() {
         return `${this.code}` ? this : void 0;
       }
-      optimizeNames(names, constants) {
-        this.code = optimizeExpr(this.code, names, constants);
+      optimizeNames(names, constants2) {
+        this.code = optimizeExpr(this.code, names, constants2);
         return this;
       }
       get names() {
@@ -12141,12 +12141,12 @@ var require_codegen = __commonJS({
         }
         return nodes.length > 0 ? this : void 0;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         const { nodes } = this;
         let i = nodes.length;
         while (i--) {
           const n = nodes[i];
-          if (n.optimizeNames(names, constants))
+          if (n.optimizeNames(names, constants2))
             continue;
           subtractNames(names, n.names);
           nodes.splice(i, 1);
@@ -12199,12 +12199,12 @@ var require_codegen = __commonJS({
           return void 0;
         return this;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         var _a;
-        this.else = (_a = this.else) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants);
-        if (!(super.optimizeNames(names, constants) || this.else))
+        this.else = (_a = this.else) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants2);
+        if (!(super.optimizeNames(names, constants2) || this.else))
           return;
-        this.condition = optimizeExpr(this.condition, names, constants);
+        this.condition = optimizeExpr(this.condition, names, constants2);
         return this;
       }
       get names() {
@@ -12227,10 +12227,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.iteration})` + super.render(opts);
       }
-      optimizeNames(names, constants) {
-        if (!super.optimizeNames(names, constants))
+      optimizeNames(names, constants2) {
+        if (!super.optimizeNames(names, constants2))
           return;
-        this.iteration = optimizeExpr(this.iteration, names, constants);
+        this.iteration = optimizeExpr(this.iteration, names, constants2);
         return this;
       }
       get names() {
@@ -12266,10 +12266,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
       }
-      optimizeNames(names, constants) {
-        if (!super.optimizeNames(names, constants))
+      optimizeNames(names, constants2) {
+        if (!super.optimizeNames(names, constants2))
           return;
-        this.iterable = optimizeExpr(this.iterable, names, constants);
+        this.iterable = optimizeExpr(this.iterable, names, constants2);
         return this;
       }
       get names() {
@@ -12311,11 +12311,11 @@ var require_codegen = __commonJS({
         (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNodes();
         return this;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         var _a, _b;
-        super.optimizeNames(names, constants);
-        (_a = this.catch) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants);
-        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants);
+        super.optimizeNames(names, constants2);
+        (_a = this.catch) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants2);
+        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants2);
         return this;
       }
       get names() {
@@ -12616,7 +12616,7 @@ var require_codegen = __commonJS({
     function addExprNames(names, from) {
       return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
     }
-    function optimizeExpr(expr, names, constants) {
+    function optimizeExpr(expr, names, constants2) {
       if (expr instanceof code_1.Name)
         return replaceName(expr);
       if (!canOptimize(expr))
@@ -12631,14 +12631,14 @@ var require_codegen = __commonJS({
         return items;
       }, []));
       function replaceName(n) {
-        const c = constants[n.str];
+        const c = constants2[n.str];
         if (c === void 0 || names[n.str] !== 1)
           return n;
         delete names[n.str];
         return c;
       }
       function canOptimize(e) {
-        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants[c.str] !== void 0);
+        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants2[c.str] !== void 0);
       }
     }
     function subtractNames(names, from) {
@@ -14600,7 +14600,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve3.call(this, root, ref);
+      let _sch = resolve4.call(this, root, ref);
       if (_sch === void 0) {
         const schema = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref];
         const { schemaId } = this.opts;
@@ -14627,7 +14627,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve3(root, ref) {
+    function resolve4(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -15491,7 +15491,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve3(baseURI, relativeURI, options) {
+    function resolve4(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -15527,50 +15527,50 @@ var require_fast_uri = __commonJS({
       schemelessOptions.skipEscape = true;
       return serialize(resolved, schemelessOptions);
     }
-    function resolveComponent(base, relative2, options, skipNormalization) {
+    function resolveComponent(base, relative3, options, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
         base = parse3(serialize(base, options), options);
-        relative2 = parse3(serialize(relative2, options), options);
+        relative3 = parse3(serialize(relative3, options), options);
       }
       options = options || {};
-      if (!options.tolerant && relative2.scheme) {
-        target.scheme = relative2.scheme;
-        target.userinfo = relative2.userinfo;
-        target.host = relative2.host;
-        target.port = relative2.port;
-        target.path = removeDotSegments(relative2.path || "");
-        target.query = relative2.query;
+      if (!options.tolerant && relative3.scheme) {
+        target.scheme = relative3.scheme;
+        target.userinfo = relative3.userinfo;
+        target.host = relative3.host;
+        target.port = relative3.port;
+        target.path = removeDotSegments(relative3.path || "");
+        target.query = relative3.query;
       } else {
-        if (relative2.userinfo !== void 0 || relative2.host !== void 0 || relative2.port !== void 0) {
-          target.userinfo = relative2.userinfo;
-          target.host = relative2.host;
-          target.port = relative2.port;
-          target.path = removeDotSegments(relative2.path || "");
-          target.query = relative2.query;
+        if (relative3.userinfo !== void 0 || relative3.host !== void 0 || relative3.port !== void 0) {
+          target.userinfo = relative3.userinfo;
+          target.host = relative3.host;
+          target.port = relative3.port;
+          target.path = removeDotSegments(relative3.path || "");
+          target.query = relative3.query;
         } else {
-          if (!relative2.path) {
+          if (!relative3.path) {
             target.path = base.path;
-            if (relative2.query !== void 0) {
-              target.query = relative2.query;
+            if (relative3.query !== void 0) {
+              target.query = relative3.query;
             } else {
               target.query = base.query;
             }
           } else {
-            if (relative2.path[0] === "/") {
-              target.path = removeDotSegments(relative2.path);
+            if (relative3.path[0] === "/") {
+              target.path = removeDotSegments(relative3.path);
             } else {
               const baseHasAuthority = base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0;
               if (baseHasAuthority && !base.path) {
-                target.path = "/" + relative2.path;
+                target.path = "/" + relative3.path;
               } else if (!base.path) {
-                target.path = relative2.path;
+                target.path = relative3.path;
               } else {
-                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative2.path;
+                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative3.path;
               }
               target.path = base.scheme === void 0 && !baseHasAuthority && target.path[0] !== "/" ? removeDotSegmentsRelative(target.path) : removeDotSegments(target.path);
             }
-            target.query = relative2.query;
+            target.query = relative3.query;
           }
           target.userinfo = base.userinfo;
           target.host = base.host;
@@ -15578,7 +15578,7 @@ var require_fast_uri = __commonJS({
         }
         target.scheme = base.scheme;
       }
-      target.fragment = relative2.fragment;
+      target.fragment = relative3.fragment;
       return target;
     }
     function equal(uriA, uriB, options) {
@@ -15882,7 +15882,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize,
-      resolve: resolve3,
+      resolve: resolve4,
       resolveComponent,
       equal,
       serialize,
@@ -26515,7 +26515,7 @@ var Protocol = class {
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-        await new Promise((resolve3) => setTimeout(resolve3, pollInterval));
+        await new Promise((resolve4) => setTimeout(resolve4, pollInterval));
         options?.signal?.throwIfAborted();
       }
     } catch (error40) {
@@ -26532,7 +26532,7 @@ var Protocol = class {
    */
   request(request, resultSchema, options) {
     const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-    return new Promise((resolve3, reject) => {
+    return new Promise((resolve4, reject) => {
       const earlyReject = (error40) => {
         reject(error40);
       };
@@ -26610,7 +26610,7 @@ var Protocol = class {
           if (!parseResult.success) {
             reject(parseResult.error);
           } else {
-            resolve3(parseResult.data);
+            resolve4(parseResult.data);
           }
         } catch (error40) {
           reject(error40);
@@ -26872,12 +26872,12 @@ var Protocol = class {
       }
     } catch {
     }
-    return new Promise((resolve3, reject) => {
+    return new Promise((resolve4, reject) => {
       if (signal.aborted) {
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
         return;
       }
-      const timeoutId = setTimeout(resolve3, interval);
+      const timeoutId = setTimeout(resolve4, interval);
       signal.addEventListener("abort", () => {
         clearTimeout(timeoutId);
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -28112,7 +28112,7 @@ var McpServer = class {
     let task = createTaskResult.task;
     const pollInterval = task.pollInterval ?? 5e3;
     while (task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled") {
-      await new Promise((resolve3) => setTimeout(resolve3, pollInterval));
+      await new Promise((resolve4) => setTimeout(resolve4, pollInterval));
       const updatedTask = await extra.taskStore.getTask(taskId);
       if (!updatedTask) {
         throw new McpError(ErrorCode.InternalError, `Task ${taskId} not found during polling`);
@@ -28776,20 +28776,20 @@ var StdioServerTransport = class {
     this.onclose?.();
   }
   send(message) {
-    return new Promise((resolve3) => {
+    return new Promise((resolve4) => {
       const json2 = serializeMessage(message);
       if (this._stdout.write(json2)) {
-        resolve3();
+        resolve4();
       } else {
-        this._stdout.once("drain", resolve3);
+        this._stdout.once("drain", resolve4);
       }
     });
   }
 };
 
 // src/mcp-server.ts
-import { readFileSync as readFileSync4, realpathSync as realpathSync4 } from "node:fs";
-import { dirname as dirname2, join as join4 } from "node:path";
+import { readFileSync as readFileSync5, realpathSync as realpathSync5 } from "node:fs";
+import { dirname as dirname3, join as join5 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/agy-windows.ts
@@ -29211,115 +29211,27 @@ function recoverPromptFromTranscript(conversationId, target, mode, startedAt, an
   return nearestPrompt;
 }
 
-// src/payload-limit.ts
-var MAX_RESULT_BYTES = 750 * 1024;
-function clipStr(s, maxChars) {
-  return s.length <= maxChars ? s : s.slice(0, maxChars) + "\u2026";
-}
-function trimSummary(s) {
-  return {
-    ...s,
-    workdir: clipStr(s.workdir, 200),
-    currentStepLabel: clipStr(s.currentStepLabel, 140),
-    model: clipStr(s.model, 80),
-    sessionId: clipStr(s.sessionId, 120)
-  };
-}
-function fitPayloadUnderLimit(payload, maxBytes = MAX_RESULT_BYTES) {
-  if (Buffer.byteLength(JSON.stringify(payload), "utf8") <= maxBytes) return payload;
-  const next = {
-    ...payload,
-    runs: payload.runs.map(trimSummary),
-    ...payload.detail !== void 0 ? {
-      detail: payload.detail ? {
-        ...payload.detail,
-        summary: trimSummary(payload.detail.summary),
-        timeline: payload.detail.timeline.map((t) => ({ ...t })),
-        diff: {
-          ...payload.detail.diff,
-          files: payload.detail.diff.files.map((f2) => ({ ...f2 }))
-        }
-      } : null
-    } : {}
-  };
-  const fits = () => Buffer.byteLength(JSON.stringify(next), "utf8") <= maxBytes;
-  if (fits()) return next;
-  next.windows = next.windows.filter((window2, i) => i < 15 || window2.conversationId === next.activeWindowId);
-  if (fits()) return next;
-  next.windows = next.windows.map((window2) => ({ ...window2, title: clipStr(window2.title, 60) }));
-  const activeDetailId = next.detail?.summary.runId;
-  const trimRunsTo = (minCount) => {
-    while (!fits() && next.runs.length > minCount) {
-      const last = next.runs[next.runs.length - 1];
-      if (activeDetailId && last?.runId === activeDetailId && next.runs.length > 1) {
-        next.runs.splice(next.runs.length - 2, 1);
-      } else {
-        next.runs.pop();
-      }
-    }
-  };
-  trimRunsTo(5);
-  if (next.detail) {
-    const detail = next.detail;
-    if (!fits() && detail.diff.files.length > 0) {
-      for (let i = detail.diff.files.length - 1; i >= 0 && !fits(); i--) {
-        if (detail.diff.files[i].patch) {
-          detail.diff.files[i].patch = "(\u5185\u5BB9\u8FC7\u5927\uFF0C\u5DF2\u7701\u7565\u8865\u4E01\u6B63\u6587)";
-          detail.diff.files[i].truncated = true;
-          detail.diff.truncated = true;
-        }
-      }
-    }
-    if (!fits()) {
-      for (let i = 0; i < detail.timeline.length && !fits(); i++) {
-        const item = detail.timeline[i];
-        item.title = clipStr(item.title, 160);
-        if (item.output && item.output.length > 300) {
-          item.output = item.output.slice(0, 300) + "\n... (\u5DF2\u4E3A\u63A7\u5236\u9762\u677F\u4F53\u79EF\u622A\u65AD)";
-        }
-        if (item.detail && item.detail.length > 300) {
-          item.detail = item.detail.slice(0, 300) + "\n... (\u5DF2\u4E3A\u63A7\u5236\u9762\u677F\u4F53\u79EF\u622A\u65AD)";
-        }
-      }
-    }
-    while (!fits() && detail.timeline.length > 0) {
-      detail.timeline.shift();
-    }
-    if (!fits() && detail.finalText.length > 2e3) {
-      detail.finalText = detail.finalText.slice(0, 2e3) + "\n... (\u6C47\u62A5\u8FC7\u957F\u5DF2\u622A\u65AD\uFF0C\u5B8C\u6574\u5185\u5BB9\u8BF7\u770B\u672C\u5730\u65E5\u5FD7)";
-    }
-    if (!fits()) {
-      detail.diff.files = [];
-      detail.diff.truncated = true;
-    }
-    if (!fits()) detail.finalText = "";
-    if (!fits()) delete detail.diff.error;
-  }
-  trimRunsTo(activeDetailId ? 1 : 0);
-  if (fits()) return next;
-  next.windows = next.windows.map((window2) => ({ ...window2, title: clipStr(window2.title, 20) }));
-  if (fits()) return next;
-  if (next.detail?.prompt) {
-    const detail = next.detail;
-    const prompt = Array.from(detail.prompt);
-    const suffix = "\n... (\u63D0\u793A\u8BCD\u8FC7\u957F\u5DF2\u622A\u65AD\uFF0C\u5B8C\u6574\u5185\u5BB9\u8BF7\u770B\u672C\u5730\u8BB0\u5F55)";
-    let low = 0;
-    let high = Math.min(2e3, prompt.length - 1);
-    while (low <= high) {
-      const mid = Math.floor((low + high) / 2);
-      detail.prompt = prompt.slice(0, mid).join("") + suffix;
-      if (fits()) low = mid + 1;
-      else high = mid - 1;
-    }
-    detail.prompt = high > 0 ? prompt.slice(0, high).join("") + suffix : void 0;
-    if (!detail.prompt) delete detail.promptSource;
-  }
-  trimRunsTo(0);
-  if (!fits() && next.detail) next.detail = null;
-  if (!fits()) next.windows = next.windows.map((window2) => ({ ...window2, title: "" }));
-  if (!fits()) throw new RangeError("Payload byte limit is smaller than the required window metadata");
-  return next;
-}
+// src/config-store.ts
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync as chmodSync2,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync as lstatSync3,
+  mkdirSync as mkdirSync2,
+  openSync,
+  readdirSync as readdirSync3,
+  readFileSync as readFileSync4,
+  readSync,
+  realpathSync as realpathSync4,
+  renameSync,
+  rmSync as rmSync2,
+  unlinkSync,
+  writeFileSync as writeFileSync2
+} from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { basename as basename2, dirname as dirname2, isAbsolute as isAbsolute2, join as join4, relative as relative2, resolve as resolve3, sep as sep4 } from "node:path";
 
 // src/runs-store.ts
 import { execFile as execFile2 } from "node:child_process";
@@ -29349,7 +29261,7 @@ function cleanGitEnv() {
   return env;
 }
 function runGit(workdir, args, timeoutMs = 4e3) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     execFile(
       "git",
       [
@@ -29368,7 +29280,7 @@ function runGit(workdir, args, timeoutMs = 4e3) {
       },
       (err, stdout, stderr) => {
         if (err) reject(new Error((stderr || err.message).trim()));
-        else resolve3(stdout);
+        else resolve4(stdout);
       }
     );
   });
@@ -30041,7 +29953,7 @@ function matchesTargetExecutable(comm, fullCmd, target) {
   return binName === "codex" || binName === "ask-codex" || argv0Name === "codex" || argv0Name === "ask-codex" || fullCmd.includes("/CodexCLI.app/Contents/MacOS/codex");
 }
 function getProcessInfo(pid) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     try {
       execFile2("ps", ["-p", String(pid), "-o", "lstart="], { timeout: 2e3 }, (lErr, lOut) => {
         const parsedTime = !lErr && lOut.trim() ? Date.parse(lOut.trim()) : NaN;
@@ -30051,27 +29963,27 @@ function getProcessInfo(pid) {
             const comm = mErr ? "" : mOut.trim();
             try {
               execFile2("ps", ["-p", String(pid), "-o", "command="], { timeout: 2e3 }, (cErr, cOut) => {
-                resolve3({ comm, command: cErr ? "" : cOut.trim(), startedAtMs });
+                resolve4({ comm, command: cErr ? "" : cOut.trim(), startedAtMs });
               });
             } catch {
-              resolve3({ comm, command: "", startedAtMs });
+              resolve4({ comm, command: "", startedAtMs });
             }
           });
         } catch {
-          resolve3({ comm: "", command: "", startedAtMs });
+          resolve4({ comm: "", command: "", startedAtMs });
         }
       });
     } catch {
-      resolve3({ comm: "", command: "", startedAtMs: null });
+      resolve4({ comm: "", command: "", startedAtMs: null });
     }
   });
 }
 function killChildren(pid) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     try {
-      execFile2("pkill", ["-TERM", "-P", String(pid)], { timeout: 2e3 }, () => resolve3());
+      execFile2("pkill", ["-TERM", "-P", String(pid)], { timeout: 2e3 }, () => resolve4());
     } catch {
-      resolve3();
+      resolve4();
     }
   });
 }
@@ -30141,6 +30053,558 @@ function persistAbortedMetaIfRunning(runsDir, metaPath, runId, target) {
   }
 }
 
+// src/config-store.ts
+var SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
+var EFFORTS = /* @__PURE__ */ new Set(["low", "medium", "high", "xhigh"]);
+var MAX_CONFIG_BYTES = 32768;
+var MAX_CLIENT_SUGGESTION_BYTES = 1024 * 1024;
+var MAX_META_SUGGESTION_BYTES = 256 * 1024;
+var MAX_HISTORY_SCAN_FILES = 200;
+function getDefaultConfig(target) {
+  return target === "codex" ? { workModel: "gpt-6.2-sol", reviewModel: "gpt-6.2-astra", effort: "high" } : { workModel: "deepseek-v4.1-flash", reviewModel: "deepseek-v4-pro", provider: "", workProvider: "", reviewProvider: "" };
+}
+function isSafeName(value) {
+  return typeof value === "string" && SAFE_NAME.test(value);
+}
+function isProvider(value) {
+  return value === "" || isSafeName(value);
+}
+function isEffort(value) {
+  return EFFORTS.has(value);
+}
+function fields(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+function validateAndNormalizeConfig(target, input) {
+  const raw = fields(input);
+  const workModel = typeof raw.workModel === "string" ? raw.workModel.trim() : "";
+  const reviewModel = typeof raw.reviewModel === "string" ? raw.reviewModel.trim() : "";
+  if (!isSafeName(workModel)) throw new Error("\u5DE5\u4F5C\u6A21\u578B\u540D\u79F0\u4E3A\u7A7A\u6216\u5305\u542B\u975E\u6CD5\u5B57\u7B26\uFF0C\u957F\u5EA6\u987B\u4E3A 1 \u81F3 120 \u4E2A\u5B57\u7B26\u3002");
+  if (!isSafeName(reviewModel)) throw new Error("\u5BA1\u67E5\u6A21\u578B\u540D\u79F0\u4E3A\u7A7A\u6216\u5305\u542B\u975E\u6CD5\u5B57\u7B26\uFF0C\u957F\u5EA6\u987B\u4E3A 1 \u81F3 120 \u4E2A\u5B57\u7B26\u3002");
+  if (target === "codex") {
+    if (!isEffort(raw.effort)) throw new Error("\u63A8\u7406\u5F3A\u5EA6\u5FC5\u987B\u4E3A low\u3001medium\u3001high \u6216 xhigh\u3002");
+    return { workModel, reviewModel, effort: raw.effort };
+  }
+  const provider = raw.provider === void 0 ? "" : raw.provider;
+  if (!isProvider(provider)) throw new Error("\u670D\u52A1\u5546\u540D\u79F0\u5305\u542B\u975E\u6CD5\u5B57\u7B26\u6216\u8D85\u8FC7 120 \u4E2A\u5B57\u7B26\u3002");
+  const workProvider = raw.workProvider === void 0 ? provider : raw.workProvider;
+  const reviewProvider = raw.reviewProvider === void 0 ? provider : raw.reviewProvider;
+  if (!isProvider(workProvider)) throw new Error("\u5DE5\u4F5C\u670D\u52A1\u5546\u540D\u79F0\u5305\u542B\u975E\u6CD5\u5B57\u7B26\u6216\u8D85\u8FC7 120 \u4E2A\u5B57\u7B26\u3002");
+  if (!isProvider(reviewProvider)) throw new Error("\u5BA1\u67E5\u670D\u52A1\u5546\u540D\u79F0\u5305\u542B\u975E\u6CD5\u5B57\u7B26\u6216\u8D85\u8FC7 120 \u4E2A\u5B57\u7B26\u3002");
+  return { workModel, reviewModel, provider: workProvider, workProvider, reviewProvider };
+}
+function statIfExists(path) {
+  try {
+    return lstatSync3(path);
+  } catch (error40) {
+    if (error40.code !== "ENOENT") throw error40;
+    return void 0;
+  }
+}
+function readRegularFile(path, maxBytes) {
+  try {
+    if (!lstatSync3(path).isFile()) return;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return;
+      if (maxBytes === void 0) return readFileSync4(fd, "utf8");
+      if (stat.size > maxBytes) return;
+      const buffer = Buffer.alloc(maxBytes + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const count = readSync(fd, buffer, length, buffer.length - length, null);
+        if (count === 0) break;
+        length += count;
+      }
+      if (length <= maxBytes) return buffer.toString("utf8", 0, length);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return void 0;
+  }
+}
+function readJsonFields(path, maxBytes) {
+  try {
+    return fields(JSON.parse(readRegularFile(path, maxBytes) ?? "null"));
+  } catch {
+    return {};
+  }
+}
+function loadConfig(target, baseDir = defaultBaseDir(target)) {
+  const defaults = getDefaultConfig(target);
+  const directory = resolve3(baseDir);
+  try {
+    if (!lstatSync3(directory).isDirectory()) return defaults;
+  } catch {
+    return defaults;
+  }
+  const raw = readJsonFields(join4(directory, "config.json"), MAX_CONFIG_BYTES);
+  const workModel = isSafeName(raw.workModel) ? raw.workModel : defaults.workModel;
+  const reviewModel = isSafeName(raw.reviewModel) ? raw.reviewModel : defaults.reviewModel;
+  if ("effort" in defaults) {
+    return { workModel, reviewModel, effort: isEffort(raw.effort) ? raw.effort : defaults.effort };
+  }
+  const provider = isProvider(raw.provider) ? raw.provider : defaults.provider;
+  const workProvider = raw.workProvider === void 0 ? provider : raw.workProvider;
+  const reviewProvider = raw.reviewProvider === void 0 ? provider : raw.reviewProvider;
+  const finalWorkProvider = isProvider(workProvider) ? workProvider : "";
+  return {
+    workModel,
+    reviewModel,
+    provider: finalWorkProvider,
+    workProvider: finalWorkProvider,
+    reviewProvider: isProvider(reviewProvider) ? reviewProvider : ""
+  };
+}
+function canonicalizePath(targetPath) {
+  let current = resolve3(targetPath);
+  const missing = [];
+  while (true) {
+    try {
+      const real = realpathSync4(current);
+      return missing.length ? join4(real, ...missing.reverse()) : real;
+    } catch {
+      const parent = dirname2(current);
+      if (parent === current) return resolve3(targetPath);
+      missing.push(basename2(current));
+      current = parent;
+    }
+  }
+}
+function isInsideDir(candidatePath, rootDir) {
+  const realRoot = canonicalizePath(rootDir);
+  const realCand = canonicalizePath(candidatePath);
+  const caseFold = process.platform === "darwin" || process.platform === "win32";
+  const a = caseFold ? realRoot.toLowerCase() : realRoot;
+  const b = caseFold ? realCand.toLowerCase() : realCand;
+  const rel = relative2(a, b);
+  if (rel === "" || !isAbsolute2(rel) && rel !== ".." && !rel.startsWith(".." + sep4)) {
+    return true;
+  }
+  try {
+    const rootStat = lstatSync3(realRoot);
+    let cur = realCand;
+    while (true) {
+      try {
+        const st = lstatSync3(cur);
+        if (st.dev === rootStat.dev && st.ino === rootStat.ino) return true;
+      } catch {
+      }
+      const parent = dirname2(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  } catch {
+  }
+  return false;
+}
+function protectedNativeDirs(clientHomeDir) {
+  const home = homedir3();
+  const raw = [
+    join4(home, ".gemini", "antigravity"),
+    defaultAntigravityDir(),
+    join4(home, ".codex"),
+    process.env.CODEX_HOME,
+    join4(home, ".dsh"),
+    process.env.DSH_HOME,
+    clientHomeDir
+  ];
+  const unique = /* @__PURE__ */ new Set();
+  for (const dir of raw) {
+    if (typeof dir === "string" && dir.length > 0) unique.add(canonicalizePath(dir));
+  }
+  return [...unique];
+}
+function assertNotProtectedDir(directory, clientHomeDir) {
+  for (const root of protectedNativeDirs(clientHomeDir)) {
+    if (isInsideDir(directory, root)) {
+      throw new Error("\u62D2\u7EDD\u5199\u5165\u6216\u4FEE\u6539\u53D7\u4FDD\u62A4\u7684\u539F\u751F\u914D\u7F6E\u76EE\u5F55\u3002");
+    }
+  }
+}
+function assertWritableConfigPath(directory, configPath, clientHomeDir) {
+  assertNotProtectedDir(directory, clientHomeDir);
+  if (!lstatSync3(directory).isDirectory()) throw new Error("\u914D\u7F6E\u76EE\u5F55\u5FC5\u987B\u662F\u771F\u5B9E\u76EE\u5F55\u3002");
+  const cfgStat = statIfExists(configPath);
+  if (cfgStat?.isSymbolicLink()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u4E0D\u80FD\u662F\u7B26\u53F7\u94FE\u63A5\u3002");
+  if (cfgStat && !cfgStat.isFile()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u8DEF\u5F84\u5FC5\u987B\u662F\u666E\u901A\u6587\u4EF6\u3002");
+}
+function saveConfig(target, input, baseDir = defaultBaseDir(target), clientHomeDir) {
+  const config2 = validateAndNormalizeConfig(target, input);
+  const directory = resolve3(baseDir);
+  const configPath = join4(directory, "config.json");
+  assertNotProtectedDir(directory, clientHomeDir);
+  const existingDir = statIfExists(directory);
+  if (!existingDir) {
+    mkdirSync2(directory, { recursive: true, mode: 448 });
+  }
+  assertWritableConfigPath(directory, configPath, clientHomeDir);
+  const tempPath = join4(directory, `.config.tmp.${process.pid}.${randomUUID()}`);
+  const fd = openSync(tempPath, "wx", 384);
+  try {
+    try {
+      writeFileSync2(fd, JSON.stringify(config2, null, 2) + "\n", "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    chmodSync2(tempPath, 384);
+    assertWritableConfigPath(directory, configPath, clientHomeDir);
+    renameSync(tempPath, configPath);
+  } finally {
+    rmSync2(tempPath, { force: true });
+  }
+  return configPayload(target, config2, baseDir, clientHomeDir);
+}
+function resetConfig(target, baseDir = defaultBaseDir(target), clientHomeDir) {
+  const directory = resolve3(baseDir);
+  const configPath = join4(directory, "config.json");
+  assertNotProtectedDir(directory, clientHomeDir);
+  const dirStat = statIfExists(directory);
+  if (dirStat) {
+    if (!dirStat.isDirectory()) throw new Error("\u914D\u7F6E\u76EE\u5F55\u5FC5\u987B\u662F\u771F\u5B9E\u76EE\u5F55\u3002");
+    const cfgStat = statIfExists(configPath);
+    if (cfgStat) {
+      if (cfgStat.isSymbolicLink()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u4E0D\u80FD\u662F\u7B26\u53F7\u94FE\u63A5\u3002");
+      if (!cfgStat.isFile()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u8DEF\u5F84\u5FC5\u987B\u662F\u666E\u901A\u6587\u4EF6\u3002");
+      try {
+        unlinkSync(configPath);
+      } catch (error40) {
+        if (error40.code !== "ENOENT") throw error40;
+      }
+    }
+  }
+  return configPayload(target, getDefaultConfig(target), baseDir, clientHomeDir);
+}
+function addSuggestion(values, value) {
+  if (isSafeName(value)) values.add(value);
+}
+function addCatalogModels(models, path, limit) {
+  const catalog = readJsonFields(path, MAX_CLIENT_SUGGESTION_BYTES).models;
+  if (!Array.isArray(catalog)) return;
+  for (const entry of catalog.slice(0, limit)) {
+    const { slug, id } = fields(entry);
+    addSuggestion(models, isSafeName(slug) ? slug : id);
+  }
+}
+function* yamlEntries(lines, indent = lines[0]?.search(/[^ ]/) ?? 0) {
+  for (let start = 0; start < lines.length; ) {
+    const line = lines[start];
+    if (line.search(/[^ ]/) !== indent) {
+      start++;
+      continue;
+    }
+    let end = start + 1;
+    while (end < lines.length && lines[end].search(/[^ ]/) > indent) end++;
+    yield { head: line.slice(indent), body: lines.slice(start + 1, end), indent };
+    start = end;
+  }
+}
+function* yamlItems(lines, indent) {
+  for (const entry of yamlEntries(lines, indent)) {
+    const match = /^(- +)(\S.*)$/.exec(entry.head);
+    if (match) yield { head: match[2], body: entry.body, fieldIndent: entry.indent + match[1].length };
+  }
+}
+function yamlScalar(raw) {
+  const value = raw.trim();
+  const quoted = /^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)')(?:[ \t]+#.*)?$/.exec(value);
+  if (quoted) return (quoted[1]?.replace(/\\(["\\])/g, "$1") ?? quoted[2].replace(/''/g, "'")).trim();
+  return value.replace(/(?:^|[ \t]+)#.*$/, "").trim();
+}
+function yamlValue(head, key) {
+  if (!head.startsWith(`${key}:`)) return;
+  const raw = head.slice(key.length + 1);
+  if (raw === "" || /^[ \t]/.test(raw)) return yamlScalar(raw);
+}
+function yamlField(lines, key, indent) {
+  for (const { head, body } of yamlEntries(lines, indent)) {
+    const value = yamlValue(head, key);
+    if (value !== void 0) return { value, body };
+  }
+}
+function yamlBody(lines, key, indent) {
+  const field = yamlField(lines, key, indent);
+  return field?.value === "" ? field.body : [];
+}
+function yamlModels(lines) {
+  const models = [];
+  for (const { head, body, fieldIndent } of yamlItems(lines)) {
+    const id = yamlValue(head, "id") ?? yamlField(body, "id", fieldIndent)?.value;
+    if (!isSafeName(id)) continue;
+    const name = yamlValue(head, "name") ?? yamlField(body, "name", fieldIndent)?.value;
+    models.push({ id, name: name?.slice(0, 120) || id });
+  }
+  return models;
+}
+function mergeProvider(catalog, id, displayName, models) {
+  let provider = catalog.get(id);
+  if (!provider) {
+    provider = { id, displayName: displayName.slice(0, 120) || id, models: [] };
+    catalog.set(id, provider);
+  }
+  const modelIds = new Set(provider.models.map((model) => model.id));
+  for (const model of models) {
+    if (modelIds.has(model.id)) continue;
+    modelIds.add(model.id);
+    provider.models.push(model);
+  }
+}
+function readDshDesktopCatalog(patch, catalog, disabledProviders) {
+  const lines = patch.split(/\r?\n/).filter((line) => !/^\s*(?:#.*)?$/.test(line));
+  let desktopDefault;
+  for (const { head, body, fieldIndent } of yamlItems(lines, 0)) {
+    const id = yamlValue(head, "id");
+    switch (id) {
+      case "agent-default-model": {
+        const config2 = yamlBody(body, "config", fieldIndent);
+        const provider = yamlField(config2, "provider")?.value;
+        const model = yamlField(config2, "model")?.value;
+        if (!desktopDefault && isSafeName(provider) && isSafeName(model)) desktopDefault = { provider, model };
+        break;
+      }
+      case "dsh-connect-workbuddy": {
+        const config2 = yamlBody(body, "config", fieldIndent);
+        const regions = yamlBody(config2, "regions");
+        for (const region of yamlEntries(regions)) {
+          const cn = yamlValue(region.head, "cn") === "";
+          if (!cn && yamlValue(region.head, "global") !== "") continue;
+          const providerId = cn ? "workbuddy" : "workbuddy-global";
+          if (yamlField(region.body, "enabled")?.value === "false") {
+            disabledProviders.add(providerId);
+            continue;
+          }
+          mergeProvider(
+            catalog,
+            providerId,
+            cn ? "WorkBuddy (CN)" : "WorkBuddy Global",
+            yamlModels(yamlBody(region.body, "lastCatalog"))
+          );
+        }
+        break;
+      }
+      case "llm-pi-ai": {
+        const config2 = yamlBody(body, "config", fieldIndent);
+        for (const provider of yamlEntries(yamlBody(config2, "providers"))) {
+          const key = /^(.+?):(?:[ \t]+#.*|[ \t]*)$/.exec(provider.head);
+          const providerId = key && yamlScalar(key[1]);
+          if (!isSafeName(providerId)) continue;
+          const displayName = yamlField(provider.body, "displayName")?.value || providerId;
+          mergeProvider(catalog, providerId, displayName, yamlModels(yamlBody(provider.body, "models")));
+        }
+        break;
+      }
+      case "llm-deepseek":
+      case "llm-deepseek-account": {
+        const config2 = yamlBody(body, "config", fieldIndent);
+        mergeProvider(catalog, "deepseek-official", "DeepSeek \u5B98\u65B9", yamlModels(yamlBody(config2, "models")));
+        break;
+      }
+    }
+  }
+  return desktopDefault;
+}
+function addDshFallbacks(catalog, disabledProviders) {
+  const fallbacks = [
+    { id: "workbuddy", displayName: "WorkBuddy (CN)", models: ["deepseek-v4.1-flash", "deepseek-v4-pro"] },
+    { id: "deepseek-official", displayName: "DeepSeek \u5B98\u65B9", models: ["deepseek-flash", "deepseek-v4-pro"] }
+  ];
+  for (const { id, displayName, models } of fallbacks) {
+    if (disabledProviders.has(id)) continue;
+    if (!catalog.get(id)?.models.length) {
+      mergeProvider(catalog, id, displayName, models.map((model) => ({ id: model, name: model })));
+    }
+  }
+}
+function historyFiles(baseDir, runsDir) {
+  try {
+    if (!lstatSync3(resolve3(baseDir)).isDirectory() || !lstatSync3(runsDir).isDirectory()) return [];
+    return readdirSync3(runsDir).filter((file2) => file2.endsWith(".meta.json")).sort().slice(-MAX_HISTORY_SCAN_FILES);
+  } catch {
+    return [];
+  }
+}
+function discoverSuggestions(target, baseDir, clientHomeDir = target === "codex" ? process.env.CODEX_HOME || join4(homedir3(), ".codex") : process.env.DSH_HOME || join4(homedir3(), ".dsh")) {
+  const models = new Set(target === "codex" ? ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-sol-sale", "gpt-6.2-astra-sale"] : ["deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-flash"]);
+  const catalog = /* @__PURE__ */ new Map();
+  const disabledProviders = /* @__PURE__ */ new Set();
+  let desktopDefault;
+  if (target === "codex") {
+    addCatalogModels(models, join4(clientHomeDir, "cc-switch-model-catalog.json"));
+    addCatalogModels(models, join4(clientHomeDir, "models_cache.json"), 20);
+    const toml = readRegularFile(join4(clientHomeDir, "config.toml"), MAX_CLIENT_SUGGESTION_BYTES) ?? "";
+    for (const match of toml.matchAll(/^[ \t]*model[ \t]*=[ \t]*"([^"\r\n]*)"[ \t]*(?:#[^\r\n]*)?\r?$/gm)) {
+      addSuggestion(models, match[1]);
+    }
+  } else {
+    const patch = readRegularFile(join4(clientHomeDir, "profiles", "desktop", "cordis.patch.yml"), MAX_CLIENT_SUGGESTION_BYTES) ?? "";
+    desktopDefault = readDshDesktopCatalog(patch, catalog, disabledProviders);
+    addDshFallbacks(catalog, disabledProviders);
+  }
+  const historyModels = /* @__PURE__ */ new Set();
+  const runsDir = runsDirOf(baseDir);
+  for (const file2 of historyFiles(baseDir, runsDir)) {
+    const meta = readJsonFields(join4(runsDir, file2), MAX_META_SUGGESTION_BYTES);
+    if (meta.target !== target) continue;
+    addSuggestion(historyModels, meta.model);
+    if (target === "dsh" && isSafeName(meta.provider) && !disabledProviders.has(meta.provider)) {
+      const entries = isSafeName(meta.model) ? [{ id: meta.model, name: meta.model }] : [];
+      mergeProvider(catalog, meta.provider, meta.provider, entries);
+    }
+  }
+  const providerCatalog = [...catalog.values()];
+  for (const provider of providerCatalog) {
+    for (const model of provider.models) models.add(model.id);
+  }
+  for (const model of historyModels) models.add(model);
+  if (target === "codex") return { suggestedModels: [...models] };
+  return {
+    suggestedModels: [...models],
+    suggestedProviders: [...catalog.keys()],
+    providerCatalog,
+    ...desktopDefault ? { desktopDefault } : {}
+  };
+}
+function configPayload(target, config2, baseDir, clientHomeDir) {
+  return {
+    target,
+    config: config2,
+    defaults: getDefaultConfig(target),
+    ...discoverSuggestions(target, baseDir, clientHomeDir),
+    configPath: join4(baseDir, "config.json")
+  };
+}
+function getConfigPayload(target, baseDir = defaultBaseDir(target), clientHomeDir) {
+  const directory = resolve3(baseDir);
+  const configPath = join4(directory, "config.json");
+  const cfgStat = statIfExists(configPath);
+  if (cfgStat?.isFile() && cfgStat.size <= MAX_CONFIG_BYTES) {
+    let fd;
+    try {
+      fd = openSync(configPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error40) {
+      const code = error40.code;
+      if (code && code !== "ENOENT") {
+        throw new Error(`\u914D\u7F6E\u6587\u4EF6\u4E0D\u53EF\u8BFB\u53D6\uFF08${code}\uFF09\uFF0C\u5DF2\u963B\u6B62\u7528\u9ED8\u8BA4\u503C\u8986\u76D6\u539F\u914D\u7F6E\u3002`);
+      }
+      fd = -1;
+    }
+    if (fd >= 0) closeSync(fd);
+  }
+  return configPayload(target, loadConfig(target, baseDir), baseDir, clientHomeDir);
+}
+
+// src/payload-limit.ts
+var MAX_RESULT_BYTES = 750 * 1024;
+function clipStr(s, maxChars) {
+  return s.length <= maxChars ? s : s.slice(0, maxChars) + "\u2026";
+}
+function trimSummary(s) {
+  return {
+    ...s,
+    workdir: clipStr(s.workdir, 200),
+    currentStepLabel: clipStr(s.currentStepLabel, 140),
+    model: clipStr(s.model, 80),
+    sessionId: clipStr(s.sessionId, 120)
+  };
+}
+function fitPayloadUnderLimit(payload, maxBytes = MAX_RESULT_BYTES) {
+  if (Buffer.byteLength(JSON.stringify(payload), "utf8") <= maxBytes) return payload;
+  const next = {
+    ...payload,
+    runs: payload.runs.map(trimSummary),
+    ...payload.detail !== void 0 ? {
+      detail: payload.detail ? {
+        ...payload.detail,
+        summary: trimSummary(payload.detail.summary),
+        timeline: payload.detail.timeline.map((t) => ({ ...t })),
+        diff: {
+          ...payload.detail.diff,
+          files: payload.detail.diff.files.map((f2) => ({ ...f2 }))
+        }
+      } : null
+    } : {}
+  };
+  const fits = () => Buffer.byteLength(JSON.stringify(next), "utf8") <= maxBytes;
+  if (fits()) return next;
+  next.windows = next.windows.filter((window2, i) => i < 15 || window2.conversationId === next.activeWindowId);
+  if (fits()) return next;
+  next.windows = next.windows.map((window2) => ({ ...window2, title: clipStr(window2.title, 60) }));
+  const activeDetailId = next.detail?.summary.runId;
+  const trimRunsTo = (minCount) => {
+    while (!fits() && next.runs.length > minCount) {
+      const last = next.runs[next.runs.length - 1];
+      if (activeDetailId && last?.runId === activeDetailId && next.runs.length > 1) {
+        next.runs.splice(next.runs.length - 2, 1);
+      } else {
+        next.runs.pop();
+      }
+    }
+  };
+  trimRunsTo(5);
+  if (next.detail) {
+    const detail = next.detail;
+    if (!fits() && detail.diff.files.length > 0) {
+      for (let i = detail.diff.files.length - 1; i >= 0 && !fits(); i--) {
+        if (detail.diff.files[i].patch) {
+          detail.diff.files[i].patch = "(\u5185\u5BB9\u8FC7\u5927\uFF0C\u5DF2\u7701\u7565\u8865\u4E01\u6B63\u6587)";
+          detail.diff.files[i].truncated = true;
+          detail.diff.truncated = true;
+        }
+      }
+    }
+    if (!fits()) {
+      for (let i = 0; i < detail.timeline.length && !fits(); i++) {
+        const item = detail.timeline[i];
+        item.title = clipStr(item.title, 160);
+        if (item.output && item.output.length > 300) {
+          item.output = item.output.slice(0, 300) + "\n... (\u5DF2\u4E3A\u63A7\u5236\u9762\u677F\u4F53\u79EF\u622A\u65AD)";
+        }
+        if (item.detail && item.detail.length > 300) {
+          item.detail = item.detail.slice(0, 300) + "\n... (\u5DF2\u4E3A\u63A7\u5236\u9762\u677F\u4F53\u79EF\u622A\u65AD)";
+        }
+      }
+    }
+    while (!fits() && detail.timeline.length > 0) {
+      detail.timeline.shift();
+    }
+    if (!fits() && detail.finalText.length > 2e3) {
+      detail.finalText = detail.finalText.slice(0, 2e3) + "\n... (\u6C47\u62A5\u8FC7\u957F\u5DF2\u622A\u65AD\uFF0C\u5B8C\u6574\u5185\u5BB9\u8BF7\u770B\u672C\u5730\u65E5\u5FD7)";
+    }
+    if (!fits()) {
+      detail.diff.files = [];
+      detail.diff.truncated = true;
+    }
+    if (!fits()) detail.finalText = "";
+    if (!fits()) delete detail.diff.error;
+  }
+  trimRunsTo(activeDetailId ? 1 : 0);
+  if (fits()) return next;
+  next.windows = next.windows.map((window2) => ({ ...window2, title: clipStr(window2.title, 20) }));
+  if (fits()) return next;
+  if (next.detail?.prompt) {
+    const detail = next.detail;
+    const prompt = Array.from(detail.prompt);
+    const suffix = "\n... (\u63D0\u793A\u8BCD\u8FC7\u957F\u5DF2\u622A\u65AD\uFF0C\u5B8C\u6574\u5185\u5BB9\u8BF7\u770B\u672C\u5730\u8BB0\u5F55)";
+    let low = 0;
+    let high = Math.min(2e3, prompt.length - 1);
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      detail.prompt = prompt.slice(0, mid).join("") + suffix;
+      if (fits()) low = mid + 1;
+      else high = mid - 1;
+    }
+    detail.prompt = high > 0 ? prompt.slice(0, high).join("") + suffix : void 0;
+    if (!detail.prompt) delete detail.promptSource;
+  }
+  trimRunsTo(0);
+  if (!fits() && next.detail) next.detail = null;
+  if (!fits()) next.windows = next.windows.map((window2) => ({ ...window2, title: "" }));
+  if (!fits()) throw new RangeError("Payload byte limit is smaller than the required window metadata");
+  return next;
+}
+
 // src/mcp-server.ts
 function getTargetConfig(target) {
   if (target === "dsh") {
@@ -30152,7 +30616,10 @@ function getTargetConfig(target) {
       openToolName: "open_dsh_monitor",
       listToolName: "dsh_list_runs",
       detailToolName: "dsh_get_run_detail",
-      abortToolName: "dsh_abort_run"
+      abortToolName: "dsh_abort_run",
+      getConfigToolName: "dsh_get_config",
+      saveConfigToolName: "dsh_save_config",
+      resetConfigToolName: "dsh_reset_config"
     };
   }
   return {
@@ -30163,10 +30630,13 @@ function getTargetConfig(target) {
     openToolName: "open_codex_monitor",
     listToolName: "codex_list_runs",
     detailToolName: "codex_get_run_detail",
-    abortToolName: "codex_abort_run"
+    abortToolName: "codex_abort_run",
+    getConfigToolName: "codex_get_config",
+    saveConfigToolName: "codex_save_config",
+    resetConfigToolName: "codex_reset_config"
   };
 }
-function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target), antigravityDir = defaultAntigravityDir()) {
+function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target), antigravityDir = defaultAntigravityDir(), clientHomeDir) {
   const cfg = getTargetConfig(target);
   const directories = { baseDir, antigravityDir };
   const server = new McpServer({
@@ -30307,6 +30777,83 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
       };
     }
   );
+  K3(
+    server,
+    cfg.getConfigToolName,
+    {
+      title: `\u8BFB\u53D6 ${cfg.title}\u914D\u7F6E`,
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    async () => {
+      try {
+        return {
+          content: [{ type: "text", text: "\u5DF2\u8BFB\u53D6\u6A21\u578B\u914D\u7F6E\u3002" }],
+          structuredContent: { ...getConfigPayload(target, baseDir, clientHomeDir) }
+        };
+      } catch (error40) {
+        const detail = error40 instanceof Error ? error40.message : String(error40);
+        return {
+          isError: true,
+          content: [{ type: "text", text: `\u65E0\u6CD5\u8BFB\u53D6\u6A21\u578B\u914D\u7F6E\u3002${detail}` }]
+        };
+      }
+    }
+  );
+  K3(
+    server,
+    cfg.saveConfigToolName,
+    {
+      title: `\u4FDD\u5B58 ${cfg.title}\u914D\u7F6E`,
+      inputSchema: {
+        workModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5DE5\u4F5C\u6A21\u578B\u3002", invalid_type_error: "\u5DE5\u4F5C\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
+        reviewModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5BA1\u67E5\u6A21\u578B\u3002", invalid_type_error: "\u5BA1\u67E5\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
+        effort: external_exports.string({ invalid_type_error: "\u63A8\u7406\u5F3A\u5EA6\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+        provider: external_exports.string({ invalid_type_error: "\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+        ...target === "dsh" ? {
+          workProvider: external_exports.string({ invalid_type_error: "\u5DE5\u4F5C\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+          reviewProvider: external_exports.string({ invalid_type_error: "\u5BA1\u67E5\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional()
+        } : {}
+      },
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    async (args) => {
+      try {
+        const payload = saveConfig(target, args, baseDir, clientHomeDir);
+        return {
+          content: [{ type: "text", text: "\u5DF2\u4FDD\u5B58\u6A21\u578B\u914D\u7F6E\u3002" }],
+          structuredContent: { ok: true, ...payload }
+        };
+      } catch (error40) {
+        const detail = error40 instanceof Error ? error40.message : String(error40);
+        return {
+          isError: true,
+          content: [{ type: "text", text: `\u65E0\u6CD5\u4FDD\u5B58\u6A21\u578B\u914D\u7F6E\u3002${detail}` }]
+        };
+      }
+    }
+  );
+  K3(
+    server,
+    cfg.resetConfigToolName,
+    {
+      title: `\u6062\u590D ${cfg.title}\u9ED8\u8BA4\u914D\u7F6E`,
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    async () => {
+      try {
+        return {
+          content: [{ type: "text", text: "\u5DF2\u6062\u590D\u9ED8\u8BA4\u6A21\u578B\u914D\u7F6E\u3002" }],
+          structuredContent: { ok: true, ...resetConfig(target, baseDir, clientHomeDir) }
+        };
+      } catch (error40) {
+        const detail = error40 instanceof Error ? error40.message : String(error40);
+        return {
+          isError: true,
+          content: [{ type: "text", text: `\u65E0\u6CD5\u6062\u590D\u9ED8\u8BA4\u914D\u7F6E\u3002${detail}` }]
+        };
+      }
+    }
+  );
   return server;
 }
 function parseCliTarget(argv) {
@@ -30316,14 +30863,14 @@ function parseCliTarget(argv) {
   throw new Error('Missing or invalid --target (expected "dsh" or "codex")');
 }
 var isMain = Boolean(
-  process.argv[1] && realpathSync4(process.argv[1]) === realpathSync4(fileURLToPath(import.meta.url))
+  process.argv[1] && realpathSync5(process.argv[1]) === realpathSync5(fileURLToPath(import.meta.url))
 );
 if (isMain) {
   const target = parseCliTarget(process.argv.slice(2));
-  const here = dirname2(fileURLToPath(import.meta.url));
+  const here = dirname3(fileURLToPath(import.meta.url));
   const loadHtml = () => {
-    const htmlPath = process.env.ASK_MONITOR_HTML || join4(here, "monitor.html");
-    return readFileSync4(htmlPath, "utf8");
+    const htmlPath = process.env.ASK_MONITOR_HTML || join5(here, "monitor.html");
+    return readFileSync5(htmlPath, "utf8");
   };
   const server = createMonitorServer(target, loadHtml);
   const transport = new StdioServerTransport();

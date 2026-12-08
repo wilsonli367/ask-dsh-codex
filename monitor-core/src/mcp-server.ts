@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { defaultAntigravityDir } from './agy-windows.js';
+import { getConfigPayload, resetConfig, saveConfig } from './config-store.js';
 import { fitPayloadUnderLimit } from './payload-limit.js';
 import {
   abortRun,
@@ -27,6 +28,9 @@ export interface TargetConfig {
   listToolName: string;
   detailToolName: string;
   abortToolName: string;
+  getConfigToolName: string;
+  saveConfigToolName: string;
+  resetConfigToolName: string;
 }
 
 export function getTargetConfig(target: MonitorTarget): TargetConfig {
@@ -40,6 +44,9 @@ export function getTargetConfig(target: MonitorTarget): TargetConfig {
       listToolName: 'dsh_list_runs',
       detailToolName: 'dsh_get_run_detail',
       abortToolName: 'dsh_abort_run',
+      getConfigToolName: 'dsh_get_config',
+      saveConfigToolName: 'dsh_save_config',
+      resetConfigToolName: 'dsh_reset_config',
     };
   }
   return {
@@ -51,6 +58,9 @@ export function getTargetConfig(target: MonitorTarget): TargetConfig {
     listToolName: 'codex_list_runs',
     detailToolName: 'codex_get_run_detail',
     abortToolName: 'codex_abort_run',
+    getConfigToolName: 'codex_get_config',
+    saveConfigToolName: 'codex_save_config',
+    resetConfigToolName: 'codex_reset_config',
   };
 }
 
@@ -59,6 +69,7 @@ export function createMonitorServer(
   loadHtml: () => string,
   baseDir = defaultBaseDir(target),
   antigravityDir = defaultAntigravityDir(),
+  clientHomeDir?: string,
 ): McpServer {
   const cfg = getTargetConfig(target);
   const directories = { baseDir, antigravityDir };
@@ -205,6 +216,86 @@ export function createMonitorServer(
         content: [{ type: 'text', text: res.message }],
         structuredContent: res,
       };
+    },
+  );
+
+  registerAppTool(
+    server,
+    cfg.getConfigToolName,
+    {
+      title: `读取 ${cfg.title}配置`,
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async () => {
+      try {
+        return {
+          content: [{ type: 'text', text: '已读取模型配置。' }],
+          structuredContent: { ...getConfigPayload(target, baseDir, clientHomeDir) },
+        };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `无法读取模型配置。${detail}` }],
+        };
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    cfg.saveConfigToolName,
+    {
+      title: `保存 ${cfg.title}配置`,
+      inputSchema: {
+        workModel: z.string({ required_error: '请填写工作模型。', invalid_type_error: '工作模型必须是字符串。' }),
+        reviewModel: z.string({ required_error: '请填写审查模型。', invalid_type_error: '审查模型必须是字符串。' }),
+        effort: z.string({ invalid_type_error: '推理强度必须是字符串。' }).optional(),
+        provider: z.string({ invalid_type_error: '服务商必须是字符串。' }).optional(),
+        ...(target === 'dsh' ? {
+          workProvider: z.string({ invalid_type_error: '工作服务商必须是字符串。' }).optional(),
+          reviewProvider: z.string({ invalid_type_error: '审查服务商必须是字符串。' }).optional(),
+        } : {}),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      try {
+        const payload = saveConfig(target, args, baseDir, clientHomeDir);
+        return {
+          content: [{ type: 'text', text: '已保存模型配置。' }],
+          structuredContent: { ok: true, ...payload },
+        };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `无法保存模型配置。${detail}` }],
+        };
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    cfg.resetConfigToolName,
+    {
+      title: `恢复 ${cfg.title}默认配置`,
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async () => {
+      try {
+        return {
+          content: [{ type: 'text', text: '已恢复默认模型配置。' }],
+          structuredContent: { ok: true, ...resetConfig(target, baseDir, clientHomeDir) },
+        };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `无法恢复默认配置。${detail}` }],
+        };
+      }
     },
   );
 
