@@ -85,6 +85,7 @@ let connected = false;
 let connectPromise: Promise<void> | null = null;
 let pendingInitialView: ViewMode | null = null;
 let refreshSeq = 0;
+let lastBootstrapAt = 0;
 
 function canCrossSession(): boolean {
   return canCrossSessionFor(state);
@@ -282,6 +283,7 @@ async function callRefresh(conversationId?: string, silentToast = false, relock 
     }
     const prevSessionId = state.data?.activeSession?.summary.conversationId ?? null;
     state.data = payload;
+    lastBootstrapAt = Date.now();
     if (!allowCross) {
       state.view = "session";
     }
@@ -2203,14 +2205,28 @@ app.ontoolresult = (result) => {
         pendingInitialView = raw.initialView;
       }
     }
-    if (raw.range === "7d" || raw.range === "30d" || raw.range === "all") {
-      state.range = raw.range;
+    const nextRange =
+      raw.range === "7d" || raw.range === "30d" || raw.range === "all"
+        ? raw.range
+        : undefined;
+    const rangeChanged = Boolean(nextRange && nextRange !== state.range);
+    if (nextRange) {
+      state.range = nextRange;
     }
     const targetId =
       typeof raw.conversationId === "string" && raw.conversationId.trim()
         ? raw.conversationId.trim()
         : undefined;
-    void callRefresh(targetId, true, Boolean(targetId));
+    const needsFetch =
+      Boolean(targetId) ||
+      rangeChanged ||
+      (!state.data && !state.refreshing) ||
+      (!state.refreshing && Date.now() - lastBootstrapAt >= 1500);
+    if (needsFetch) {
+      void callRefresh(targetId, true, Boolean(targetId));
+    } else {
+      render();
+    }
     return;
   }
   const payload = raw as unknown as BootstrapPayload;
@@ -2220,6 +2236,7 @@ app.ontoolresult = (result) => {
       ensureLockedRoot(payload);
     }
     state.data = payload;
+    lastBootstrapAt = Date.now();
     state.view = canCrossSession() ? payload.initialView || state.view : "session";
     state.range = payload.range || state.range;
     state.loading = false;
@@ -2274,7 +2291,6 @@ async function init() {
   render();
   try {
     await connectHost();
-    render();
   } catch (err) {
     state.error = err instanceof Error ? err.message : String(err);
     state.loading = false;
@@ -2282,12 +2298,12 @@ async function init() {
     return;
   }
 
-  // Fallback: if host opened the resource without delivering ontoolresult within 1.5s, pull bootstrap directly
-  window.setTimeout(() => {
-    if (!state.data && state.loading && !state.refreshing) {
-      void callRefresh(undefined, true);
-    }
-  }, 1500);
+  // Pull bootstrap immediately after host handshake instead of waiting 1.5s for an optional ontoolresult push.
+  if (!state.data && !state.refreshing) {
+    void callRefresh(undefined, true);
+  } else {
+    render();
+  }
 }
 
 window.addEventListener("resize", () => {

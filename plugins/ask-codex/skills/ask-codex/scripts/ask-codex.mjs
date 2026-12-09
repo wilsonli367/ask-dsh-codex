@@ -373,7 +373,7 @@ async function run(name, workdir, model, prompt, codexArgs) {
   }
 
   const tsPrefix = formatTsPrefix();
-  const logBase = join(LOG_DIR, tsPrefix);
+  const logBase = join(LOG_DIR, `${tsPrefix}-${process.pid}`);
   const runId = `${tsPrefix}-${process.pid}-${name}`;
   const outPath = `${logBase}-${name}.md`;
   const errPath = `${logBase}-${name}.log`;
