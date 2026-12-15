@@ -4,11 +4,14 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -34,9 +37,26 @@ function formatStamp(d = new Date()) {
   );
 }
 
+function removeSymlinkOrJunction(targetPath) {
+  try {
+    unlinkSync(targetPath);
+  } catch {
+    rmdirSync(targetPath);
+  }
+}
+
 function syncDirInPlace(src, dest) {
-  // Update files in place without removing the root directory, because on Windows
+  // Update files in place without removing a real root directory, because on Windows
   // a running Antigravity MCP server holds the plugin directory as its cwd (rmSync -> EPERM).
+  // Never follow symlinks or Windows junctions into external directories (e.g. ~/.ask-*).
+  if (pathExistsOrSymlink(dest)) {
+    const destStat = lstatSync(dest);
+    if (destStat.isSymbolicLink()) {
+      removeSymlinkOrJunction(dest);
+    } else if (!destStat.isDirectory()) {
+      rmSync(dest, { force: true });
+    }
+  }
   mkdirSync(dest, { recursive: true });
   const srcEntries = readdirSync(src, { withFileTypes: true });
   const expectedNames = new Set(srcEntries.map((e) => e.name));
@@ -47,6 +67,14 @@ function syncDirInPlace(src, dest) {
     if (entry.isDirectory()) {
       syncDirInPlace(srcPath, destPath);
     } else if (entry.isFile()) {
+      if (pathExistsOrSymlink(destPath)) {
+        const st = lstatSync(destPath);
+        if (st.isSymbolicLink()) {
+          removeSymlinkOrJunction(destPath);
+        } else if (st.isDirectory()) {
+          rmSync(destPath, { recursive: true, force: true });
+        }
+      }
       const tmpPath = join(dest, `.tmp-${entry.name}-${process.pid}-${Date.now()}`);
       copyFileSync(srcPath, tmpPath);
       try {
@@ -60,10 +88,46 @@ function syncDirInPlace(src, dest) {
 
   for (const existing of readdirSync(dest, { withFileTypes: true })) {
     if (expectedNames.has(existing.name) || existing.name.startsWith('.tmp-')) continue;
+    const stalePath = join(dest, existing.name);
     try {
-      rmSync(join(dest, existing.name), { recursive: true, force: true });
+      if (existing.isSymbolicLink()) {
+        removeSymlinkOrJunction(stalePath);
+      } else {
+        rmSync(stalePath, { recursive: true, force: true });
+      }
     } catch {
       // Ignore locked stale entries on Windows
+    }
+  }
+}
+
+function pathExistsOrSymlink(targetPath) {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return false;
+    throw err;
+  }
+}
+
+function assertRealManagedDirs(rootDir, relativeSegmentsList) {
+  const checked = new Set();
+  const verify = (p) => {
+    if (checked.has(p)) return;
+    checked.add(p);
+    if (!pathExistsOrSymlink(p)) return;
+    const st = lstatSync(p);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`拒绝安装：目标目录不能是符号链接或非目录路径（${p}），请先检查该路径后再重试。`);
+    }
+  };
+  verify(rootDir);
+  for (const segments of relativeSegmentsList) {
+    let cur = rootDir;
+    for (const seg of segments) {
+      cur = join(cur, seg);
+      verify(cur);
     }
   }
 }
@@ -118,32 +182,36 @@ function writePosixLink(binDir, name, scriptPath) {
   symlinkSync(scriptPath, linkPath);
 }
 
+assertRealManagedDirs(resolve(GEMINI_DIR), [
+  ['config', 'plugins'],
+  ['config', 'skills'],
+  ['antigravity', 'bin'],
+]);
+
 mkdirSync(PLUGINS_DIR, { recursive: true });
 mkdirSync(SKILLS_DIR, { recursive: true });
 mkdirSync(BIN_DIR, { recursive: true });
 
-for (const pluginName of ['ask-dsh', 'ask-codex', 'ask-workbuddy', 'agy-context-monitor']) {
+for (const pluginName of ['ask-suite', 'agy-context-monitor']) {
   syncDirInPlace(join(ROOT, 'plugins', pluginName), join(PLUGINS_DIR, pluginName));
 }
 syncDirInPlace(join(ROOT, 'skills', 'gpt-prompt-architect'), join(SKILLS_DIR, 'gpt-prompt-architect'));
 
-const dshScript = resolve(PLUGINS_DIR, 'ask-dsh', 'skills', 'ask-dsh', 'scripts', 'ask-dsh');
+const dshScript = resolve(PLUGINS_DIR, 'ask-suite', 'skills', 'ask-dsh', 'scripts', 'ask-dsh');
 const dshMjs = `${dshScript}.mjs`;
-const codexScript = resolve(PLUGINS_DIR, 'ask-codex', 'skills', 'ask-codex', 'scripts', 'ask-codex');
+const codexScript = resolve(PLUGINS_DIR, 'ask-suite', 'skills', 'ask-codex', 'scripts', 'ask-codex');
 const codexMjs = `${codexScript}.mjs`;
-const wbScript = resolve(PLUGINS_DIR, 'ask-workbuddy', 'skills', 'ask-workbuddy', 'scripts', 'ask-workbuddy');
+const wbScript = resolve(PLUGINS_DIR, 'ask-suite', 'skills', 'ask-workbuddy', 'scripts', 'ask-workbuddy');
 const wbMjs = `${wbScript}.mjs`;
 
 for (const file of [
   dshScript,
   dshMjs,
-  join(PLUGINS_DIR, 'ask-dsh', 'dist', 'mcp-server.mjs'),
   codexScript,
   codexMjs,
-  join(PLUGINS_DIR, 'ask-codex', 'dist', 'mcp-server.mjs'),
   wbScript,
   wbMjs,
-  join(PLUGINS_DIR, 'ask-workbuddy', 'dist', 'mcp-server.mjs'),
+  join(PLUGINS_DIR, 'ask-suite', 'dist', 'mcp-server.mjs'),
   join(PLUGINS_DIR, 'agy-context-monitor', 'dist', 'mcp-server.mjs'),
 ]) {
   safeChmod(file, 0o755);
@@ -157,6 +225,22 @@ if (IS_WIN) {
   writePosixLink(BIN_DIR, 'ask-dsh', dshScript);
   writePosixLink(BIN_DIR, 'ask-codex', codexScript);
   writePosixLink(BIN_DIR, 'ask-workbuddy', wbScript);
+}
+
+// Clean up legacy split plugins (never touch ~/.ask-codex, ~/.ask-dsh, ~/.ask-workbuddy user data).
+const lockedLegacy = [];
+for (const legacyName of ['ask-dsh', 'ask-codex', 'ask-workbuddy']) {
+  const legacyPath = join(PLUGINS_DIR, legacyName);
+  if (!pathExistsOrSymlink(legacyPath)) continue;
+  try {
+    if (lstatSync(legacyPath).isSymbolicLink()) {
+      removeSymlinkOrJunction(legacyPath);
+    } else {
+      rmSync(legacyPath, { recursive: true, force: true });
+    }
+  } catch {
+    lockedLegacy.push(legacyPath);
+  }
 }
 
 const geminiMd = join(GEMINI_DIR, 'GEMINI.md');
@@ -178,14 +262,20 @@ if (WITH_RULES) {
 }
 
 console.log('安装完成：');
-console.log(`  - 插件: ${join(PLUGINS_DIR, 'ask-dsh')} , ${join(PLUGINS_DIR, 'ask-codex')} , ${join(PLUGINS_DIR, 'ask-workbuddy')} , ${join(PLUGINS_DIR, 'agy-context-monitor')}`);
+console.log(`  - 插件: ${join(PLUGINS_DIR, 'ask-suite')}（三合一 Ask 监控 + 三套派单技能） , ${join(PLUGINS_DIR, 'agy-context-monitor')}`);
 console.log(`  - 技能: ${join(SKILLS_DIR, 'gpt-prompt-architect')}`);
 if (IS_WIN) {
   console.log(`  - 命令: ${join(BIN_DIR, 'ask-dsh.cmd')} , ${join(BIN_DIR, 'ask-codex.cmd')} , ${join(BIN_DIR, 'ask-workbuddy.cmd')}`);
 } else {
   console.log(`  - 命令: ${join(BIN_DIR, 'ask-dsh')} , ${join(BIN_DIR, 'ask-codex')} , ${join(BIN_DIR, 'ask-workbuddy')}`);
 }
+if (lockedLegacy.length > 0) {
+  console.log();
+  console.log('提示：以下旧版分体插件目录因进程占用未能自动删除，请在关闭 Antigravity 后手动删除或重新运行本安装脚本：');
+  for (const p of lockedLegacy) console.log(`  - ${p}`);
+}
 console.log();
+console.log('提示：若此前已安装过旧版分体插件，请重启一次 Antigravity 让旧进程退出并启用全新的「Ask 监控」。');
 console.log('下一步请在终端分别自检（确保已登录对应客户端 / CLI 或配置 API Key）：');
 console.log('  ask-dsh --check');
 console.log('  ask-codex --check');

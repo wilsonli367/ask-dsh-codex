@@ -10,28 +10,98 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { defaultAntigravityDir } from './agy-windows.js';
-import { getConfigPayload, resetConfig, saveConfig } from './config-store.js';
+import {
+  getAllConfigPayload,
+  getConfigPayload,
+  resetAllConfig,
+  resetConfig,
+  saveAllConfig,
+  saveConfig,
+} from './config-store.js';
 import { fitPayloadUnderLimit } from './payload-limit.js';
 import {
   abortRun,
   defaultBaseDir,
   getMonitorSnapshot,
 } from './runs-store.js';
-import type { MonitorTarget } from './types.js';
+import { MONITOR_TARGETS, type MonitorServerTarget, type MonitorTarget } from './types.js';
 import { getTargetConfig, type TargetConfig } from './mcp-server-target.js';
 
 export { getTargetConfig, type TargetConfig } from './mcp-server-target.js';
 
+function singleBaseDirFor(
+  target: MonitorTarget,
+  baseDir?: string | Partial<Record<MonitorTarget, string>>,
+): string {
+  if (typeof baseDir === 'string') return baseDir;
+  return baseDir?.[target] ?? defaultBaseDir(target);
+}
+
+function singleClientHomeDirFor(
+  target: MonitorTarget,
+  clientHomeDir?: string | Partial<Record<MonitorTarget, string>>,
+): string | undefined {
+  return typeof clientHomeDir === 'string' ? clientHomeDir : clientHomeDir?.[target];
+}
+
+const codexConfigSchema = z.object({
+  workModel: z.string({ required_error: '请填写工作模型。', invalid_type_error: '工作模型必须是字符串。' }),
+  reviewModel: z.string({ required_error: '请填写审查模型。', invalid_type_error: '审查模型必须是字符串。' }),
+  effort: z.string({ required_error: '请填写推理强度。', invalid_type_error: '推理强度必须是字符串。' }),
+});
+
+const dshConfigSchema = z.object({
+  workModel: z.string({ required_error: '请填写工作模型。', invalid_type_error: '工作模型必须是字符串。' }),
+  reviewModel: z.string({ required_error: '请填写审查模型。', invalid_type_error: '审查模型必须是字符串。' }),
+  provider: z.string({ invalid_type_error: '服务商必须是字符串。' }).optional(),
+  workProvider: z.string({ invalid_type_error: '工作服务商必须是字符串。' }).optional(),
+  reviewProvider: z.string({ invalid_type_error: '审查服务商必须是字符串。' }).optional(),
+  effort: z.string({ invalid_type_error: '推理强度必须是字符串。' }).optional(),
+  workEffort: z.string({ invalid_type_error: '工作思考强度必须是字符串。' }).optional(),
+  reviewEffort: z.string({ invalid_type_error: '审查思考强度必须是字符串。' }).optional(),
+});
+
+const workbuddyConfigSchema = z.object({
+  workModel: z.string({ required_error: '请填写工作模型。', invalid_type_error: '工作模型必须是字符串。' }),
+  reviewModel: z.string({ required_error: '请填写审查模型。', invalid_type_error: '审查模型必须是字符串。' }),
+  effort: z.string({ required_error: '请填写推理强度。', invalid_type_error: '推理强度必须是字符串。' }),
+});
+
+function injectRuntimeTarget(html: string, target: MonitorServerTarget, title: string): string {
+  const payload = JSON.stringify({ target, title }).replace(/</g, '\\u003c');
+  const scriptTag = `<script>window.__ASK_MONITOR_RUNTIME__=${payload};</script>`;
+  if (html.includes('</head>')) {
+    return html.replace('</head>', () => `${scriptTag}</head>`);
+  }
+  const scriptIdx = html.indexOf('<script');
+  if (scriptIdx !== -1) {
+    return `${html.slice(0, scriptIdx)}${scriptTag}${html.slice(scriptIdx)}`;
+  }
+  return `${scriptTag}${html}`;
+}
 
 export function createMonitorServer(
-  target: MonitorTarget,
+  target: MonitorServerTarget,
   loadHtml: () => string,
-  baseDir = defaultBaseDir(target),
+  baseDir?: string | Partial<Record<MonitorTarget, string>>,
   antigravityDir = defaultAntigravityDir(),
-  clientHomeDir?: string,
+  clientHomeDir?: string | Partial<Record<MonitorTarget, string>>,
 ): McpServer {
   const cfg = getTargetConfig(target);
-  const directories = { baseDir, antigravityDir };
+  const isAll = target === 'all';
+  const allBaseDirs: Record<MonitorTarget, string> = {
+    codex: singleBaseDirFor('codex', baseDir),
+    dsh: singleBaseDirFor('dsh', baseDir),
+    workbuddy: singleBaseDirFor('workbuddy', baseDir),
+  };
+  const allClientHomeDirs: Partial<Record<MonitorTarget, string>> | undefined = typeof clientHomeDir === 'string'
+    ? { codex: clientHomeDir, dsh: clientHomeDir, workbuddy: clientHomeDir }
+    : clientHomeDir;
+  const protectedClientHomes = allClientHomeDirs
+    ? MONITOR_TARGETS.map((entry) => allClientHomeDirs[entry])
+    : undefined;
+  const singleBaseDir = target === 'all' ? allBaseDirs.codex : singleBaseDirFor(target, baseDir);
+  const singleClientHomeDir = target === 'all' ? undefined : singleClientHomeDirFor(target, clientHomeDir);
   const server = new McpServer({
     name: cfg.serverName,
     version: '1.0.0',
@@ -51,7 +121,7 @@ export function createMonitorServer(
         {
           uri: cfg.resourceUri,
           mimeType: RESOURCE_MIME_TYPE,
-          text: loadHtml(),
+          text: injectRuntimeTarget(loadHtml(), cfg.target, cfg.title),
           _meta: { ui: { prefersBorder: false } },
         },
       ],
@@ -66,6 +136,10 @@ export function createMonitorServer(
       description: `在右侧栏或全屏页面打开 ${cfg.title} 实时进度看板（仅当用户明确要求打开看板时调用）。`,
       inputSchema: {
         runId: z.string().optional().describe('可选，指定要展示的任务 runId；留空默认展示最新任务'),
+        ...(isAll ? {
+          target: z.enum(['codex', 'dsh', 'workbuddy']).optional()
+            .describe('可选，指定任务所属引擎；同名 runId 时用于精确定位'),
+        } : {}),
         conversationId: z.string().optional().describe('可选，指定要绑定的反重力主窗口对话 ID；留空时自动识别当前活跃主窗口'),
       },
       _meta: {
@@ -81,10 +155,15 @@ export function createMonitorServer(
       },
     },
     async (args) => {
+      const runTarget = isAll
+        ? (args as { target?: MonitorTarget } | undefined)?.target
+        : undefined;
       const payload = fitPayloadUnderLimit(await getMonitorSnapshot(target, {
-        ...directories,
+        antigravityDir,
+        ...(isAll ? { baseDirs: allBaseDirs } : { baseDir: singleBaseDir }),
         windowId: args?.conversationId,
         runId: args?.runId,
+        ...(isAll ? { runTarget } : {}),
         limit: 20,
         preferRunWindow: true,
       }));
@@ -115,7 +194,8 @@ export function createMonitorServer(
     },
     async (args) => {
       const payload = fitPayloadUnderLimit(await getMonitorSnapshot(target, {
-        ...directories,
+        antigravityDir,
+        ...(isAll ? { baseDirs: allBaseDirs } : { baseDir: singleBaseDir }),
         windowId: args?.windowId,
         limit: args?.limit ?? 25,
         includeDetail: false,
@@ -135,6 +215,10 @@ export function createMonitorServer(
       description: '读取单个任务的实时时间线、改动对比和额度统计（仅界面轮询用）',
       inputSchema: {
         runId: z.string().optional(),
+        ...(isAll ? {
+          target: z.enum(['codex', 'dsh', 'workbuddy']).optional()
+            .describe('可选，指定任务所属引擎；同名 runId 时用于精确定位'),
+        } : {}),
         windowId: z.string().optional(),
       },
       _meta: {
@@ -142,9 +226,14 @@ export function createMonitorServer(
       },
     },
     async (args) => {
+      const runTarget = isAll
+        ? (args as { target?: MonitorTarget } | undefined)?.target
+        : undefined;
       const payload = fitPayloadUnderLimit(await getMonitorSnapshot(target, {
-        ...directories,
+        antigravityDir,
+        ...(isAll ? { baseDirs: allBaseDirs } : { baseDir: singleBaseDir }),
         runId: args?.runId,
+        ...(isAll ? { runTarget } : {}),
         windowId: args?.windowId,
         limit: 25,
       }));
@@ -161,15 +250,24 @@ export function createMonitorServer(
     {
       title: `中止 ${cfg.title}任务`,
       description: '向正在运行的任务发送中止信号（仅界面按钮调用）',
-      inputSchema: {
-        runId: z.string(),
-      },
+      inputSchema: isAll
+        ? {
+            runId: z.string(),
+            target: z.enum(['codex', 'dsh', 'workbuddy']),
+          }
+        : {
+            runId: z.string(),
+          },
       _meta: {
         ui: { visibility: ['app'] },
       },
     },
     async (args) => {
-      const res = await abortRun(target, args.runId, baseDir);
+      const abortTarget: MonitorTarget = isAll
+        ? (args as { target: MonitorTarget }).target
+        : target as MonitorTarget;
+      const abortBaseDir = isAll ? allBaseDirs[abortTarget] : singleBaseDir;
+      const res = await abortRun(abortTarget, args.runId, abortBaseDir);
       return {
         isError: !res.ok,
         content: [{ type: 'text', text: res.message }],
@@ -187,9 +285,12 @@ export function createMonitorServer(
     },
     async () => {
       try {
+        const payload = isAll
+          ? getAllConfigPayload(allBaseDirs, allClientHomeDirs)
+          : getConfigPayload(target as MonitorTarget, singleBaseDir, singleClientHomeDir);
         return {
           content: [{ type: 'text', text: '已读取模型配置。' }],
-          structuredContent: { ...getConfigPayload(target, baseDir, clientHomeDir) },
+          structuredContent: { ...payload },
         };
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -206,21 +307,35 @@ export function createMonitorServer(
     cfg.saveConfigToolName,
     {
       title: `保存 ${cfg.title}配置`,
-      inputSchema: {
-        workModel: z.string({ required_error: '请填写工作模型。', invalid_type_error: '工作模型必须是字符串。' }),
-        reviewModel: z.string({ required_error: '请填写审查模型。', invalid_type_error: '审查模型必须是字符串。' }),
-        effort: z.string({ invalid_type_error: '推理强度必须是字符串。' }).optional(),
-        provider: z.string({ invalid_type_error: '服务商必须是字符串。' }).optional(),
-        ...(target === 'dsh' ? {
-          workProvider: z.string({ invalid_type_error: '工作服务商必须是字符串。' }).optional(),
-          reviewProvider: z.string({ invalid_type_error: '审查服务商必须是字符串。' }).optional(),
-        } : {}),
-      },
+      inputSchema: isAll
+        ? {
+            codex: codexConfigSchema.optional(),
+            dsh: dshConfigSchema.optional(),
+            workbuddy: workbuddyConfigSchema.optional(),
+          }
+        : {
+            workModel: z.string({ required_error: '请填写工作模型。', invalid_type_error: '工作模型必须是字符串。' }),
+            reviewModel: z.string({ required_error: '请填写审查模型。', invalid_type_error: '审查模型必须是字符串。' }),
+            effort: z.string({ invalid_type_error: '推理强度必须是字符串。' }).optional(),
+            provider: z.string({ invalid_type_error: '服务商必须是字符串。' }).optional(),
+            ...(target === 'dsh' ? {
+              workProvider: z.string({ invalid_type_error: '工作服务商必须是字符串。' }).optional(),
+              reviewProvider: z.string({ invalid_type_error: '审查服务商必须是字符串。' }).optional(),
+              workEffort: z.string({ invalid_type_error: '工作思考强度必须是字符串。' }).optional(),
+              reviewEffort: z.string({ invalid_type_error: '审查思考强度必须是字符串。' }).optional(),
+            } : {}),
+          },
       _meta: { ui: { visibility: ['app'] } },
     },
     async (args) => {
       try {
-        const payload = saveConfig(target, args, baseDir, clientHomeDir);
+        const payload = isAll
+          ? saveAllConfig(
+              args as Partial<Record<MonitorTarget, unknown>>,
+              allBaseDirs,
+              allClientHomeDirs,
+            )
+          : saveConfig(target as MonitorTarget, args, singleBaseDir, singleClientHomeDir, protectedClientHomes);
         return {
           content: [{ type: 'text', text: '已保存模型配置。' }],
           structuredContent: { ok: true, ...payload },
@@ -244,9 +359,12 @@ export function createMonitorServer(
     },
     async () => {
       try {
+        const payload = isAll
+          ? resetAllConfig(allBaseDirs, allClientHomeDirs)
+          : resetConfig(target as MonitorTarget, singleBaseDir, singleClientHomeDir, protectedClientHomes);
         return {
           content: [{ type: 'text', text: '已恢复默认模型配置。' }],
-          structuredContent: { ok: true, ...resetConfig(target, baseDir, clientHomeDir) },
+          structuredContent: { ok: true, ...payload },
         };
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -261,11 +379,11 @@ export function createMonitorServer(
   return server;
 }
 
-function parseCliTarget(argv: string[]): MonitorTarget {
+function parseCliTarget(argv: string[]): MonitorServerTarget {
   const idx = argv.indexOf('--target');
   const val = idx !== -1 ? argv[idx + 1] : process.env.ASK_MONITOR_TARGET;
-  if (val === 'dsh' || val === 'codex' || val === 'workbuddy') return val;
-  throw new Error('Missing or invalid --target (expected "dsh", "codex" or "workbuddy")');
+  if (val === 'all' || val === 'dsh' || val === 'codex' || val === 'workbuddy') return val;
+  throw new Error('Missing or invalid --target (expected "all", "dsh", "codex" or "workbuddy")');
 }
 
 const isMain = Boolean(

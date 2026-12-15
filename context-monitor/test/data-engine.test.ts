@@ -1739,3 +1739,38 @@ test("side-pane surface lock hides global view and allows only current session t
   assert.equal(isConversationAllowedInSidePane("fresh-sub-run", "root-a", sessions, activeRoot), true);
   assert.equal(isConversationAllowedInSidePane("root-b", "root-a", sessions, activeRoot), false);
 });
+
+test("bootstrap selects recently viewed + latest user input session over background-churning active session", (t) => {
+  const { antigravityDir, engine } = fixture(t);
+  writeTranscript(antigravityDir, "win-current", [turn(1000, 500, 100)]);
+  writeTranscript(antigravityDir, "win-bg", [turn(2000, 500, 100)]);
+  writeTranscript(antigravityDir, "win-closed", [turn(1500, 500, 100)]);
+
+  const dbPath = join(antigravityDir, "conversation_summaries.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE conversation_summaries (
+    conversation_id text PRIMARY KEY,
+    title text NOT NULL DEFAULT '',
+    last_modified_time datetime NOT NULL,
+    workspace_uris text NOT NULL DEFAULT '',
+    parent_conversation_id text NOT NULL DEFAULT '',
+    nesting_depth integer NOT NULL DEFAULT 0,
+    not_fully_idle numeric NOT NULL DEFAULT 0,
+    last_user_input_time datetime NOT NULL DEFAULT ''
+  )`);
+  const ins = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+  ins.run("win-current", "当前对话", "2026-12-14 18:24:11+00:00", "", "", 0, 1, "2026-12-14 18:23:43+00:00");
+  ins.run("win-bg", "后台跑活对话", "2026-12-14 18:24:12+00:00", "", "", 0, 1, "2026-12-14 18:09:04+00:00");
+  ins.run("win-closed", "已切走对话", "2026-12-14 18:15:13+00:00", "", "", 0, 0, "2026-12-14 18:10:11+00:00");
+  db.close();
+
+  const annDir = join(antigravityDir, "annotations");
+  mkdirSync(annDir, { recursive: true });
+  writeFileSync(join(annDir, "win-current.pbtxt"), 'title:"当前对话"  last_user_view_time:{seconds:1797272698  nanos:479000000}\n');
+  writeFileSync(join(annDir, "win-bg.pbtxt"), 'title:"后台跑活对话"  last_user_view_time:{seconds:1797272698  nanos:479000000}\n');
+  writeFileSync(join(annDir, "win-closed.pbtxt"), 'title:"已切走对话"  last_user_view_time:{seconds:1797272534  nanos:912000000}\n');
+
+  const boot = engine.getBootstrap();
+  assert.equal(boot.activeSession?.summary.conversationId, "win-current");
+  assert.deepEqual(boot.sessions.map((s) => s.conversationId), ["win-current", "win-bg", "win-closed"]);
+});

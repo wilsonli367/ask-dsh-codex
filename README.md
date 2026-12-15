@@ -1,15 +1,13 @@
 # ask-dsh-codex
 
-适用于 **Google Antigravity (macOS / Windows)** 的 AI 团队派单与上下文监控四件套插件包，包含：
+适用于 **Google Antigravity (macOS / Windows)** 的 AI 团队派单与上下文监控插件包，包含：
 
-- **`ask-dsh`**：调用本机 **DeepSeek Harness (`dsh`)** 执行写代码、续聊、只读终审与联网调研，带独立右侧栏 **`DSH 监控`** 看板（侧边栏锁定当前会话、查看与一键复制派单提示词）。
-- **`ask-codex`**：调用本机 **Codex CLI (`codex`)** 执行写代码、续聊、只读终审与联网调研，带独立右侧栏 **`Codex 监控`** 看板（侧边栏锁定当前会话、查看与一键复制派单提示词）。
-- **`ask-workbuddy`**：调用腾讯官方 **CodeBuddy Code CLI (`codebuddy`，WorkBuddy 同源引擎，macOS / Windows 通用)** 执行写代码、续聊、只读终审与联网调研，带独立右侧栏 **`WorkBuddy 监控`** 看板（实时展示消耗积分 Credits、账号模型清单与思考强度设置）。
-- **`agy-context-monitor` (`Context Monitor`)**：纯只读、零上下文污染的 Antigravity 上下文与缓存诊断插件（侧边栏锁定本会话诊断、左侧全局入口支持跨会话总览），实时查看上下文占用、缓存命中率、5h/每周额度估算，并与 `ask-codex` / `ask-dsh` / `ask-workbuddy` 联动实现**单对话严格一一对应的派单双币种估费、积分统计与可展开逐笔明细**。
+- **`ask-suite` (`Ask Suite`)**：三合一整合插件，内置 **`ask-codex`**（Codex CLI）、**`ask-dsh`**（DeepSeek Harness）与 **`ask-workbuddy`**（腾讯 CodeBuddy Code CLI / WorkBuddy 同源引擎）三套派单技能，以及统一右侧栏/左侧栏 **`Ask 监控`** 看板（纯时间线混排三引擎任务、按当前任务动态切换引擎徽标与积分列、单弹窗纵向管理三套默认模型与思考强度）。
+- **`agy-context-monitor` (`Context Monitor`)**：纯只读、零上下文污染的 Antigravity 上下文与缓存诊断插件（侧边栏支持直接切换单个会话、左侧全局入口支持跨会话总览），实时查看上下文占用、缓存命中率、5h/每周额度估算，并与 `ask-codex` / `ask-dsh` / `ask-workbuddy` 联动实现**单对话严格一一对应的派单双币种估费、积分统计与可展开逐笔明细**。
 - **`gpt-prompt-architect`**：把口语化需求编译成高精准 GPT 指令的技能。
 - **`templates/GEMINI.md`**：总指挥协作流全局规则模板（生图仅用 Antigravity 内置能力）。
 
-> 注：四个插件均已预编译为零依赖单文件产物，纯本地只读数据源（对 `~/.gemini/antigravity`、`~/.codebuddy`、`~/.workbuddy` 等原生目录零写入，零额外模型额度开销）。
+> 注：插件均已预编译为零依赖单文件产物，纯本地只读数据源（对 `~/.gemini/antigravity`、`~/.codebuddy`、`~/.workbuddy` 等原生目录零写入，零额外模型额度开销）；从旧版分体三插件升级时，安装脚本会自动清理旧插件目录并保留 `~/.ask-codex` / `~/.ask-dsh` / `~/.ask-workbuddy` 全部历史配置与日志。
 
 ---
 
@@ -72,7 +70,7 @@ ask-workbuddy --check
   * 只读终审（`--review`）：默认 **`gpt-6.2-astra`**。
   * 临时切换模型：可设置 `CODEX_WORK_MODEL`、`CODEX_REVIEW_MODEL`、`SOL_EFFORT`。
 * **`ask-workbuddy`**：
-  * 写代码 / 续聊 / 终审 / 自检：默认均为免费模型 **`hy4flash-free`**（0 积分，防误烧额度），可在「WorkBuddy 监控 -> ⚙ 设置」中随时切换账号下的其他模型与思考强度（`minimal` ~ `max`）。
+  * 写代码 / 续聊 / 终审 / 自检：默认均为免费模型 **`hy4flash-free`**（0 积分，防误烧额度），可在「Ask 监控 -> ⚙ 设置」的 WorkBuddy 分组中随时切换账号下的其他模型与思考强度（`minimal` ~ `max`）。
   * 临时切换模型：可设置 `WORKBUDDY_MODEL`、`WORKBUDDY_WORK_MODEL`、`WORKBUDDY_REVIEW_MODEL`、`WORKBUDDY_EFFORT`。
 
 ---
@@ -80,13 +78,14 @@ ask-workbuddy --check
 ## 右侧栏与左侧栏监控面板
 
 * **平时运行任务不会自动弹窗**，互不打扰。
-* 打开方式：在 Antigravity 右侧栏点击 **`+`**（或左侧导航栏全屏入口），分别选择 **`Context Monitor`**、**`DSH 监控`**、**`Codex 监控`** 或 **`WorkBuddy 监控`**。
-* **`DSH 监控` / `Codex 监控` / `WorkBuddy 监控`**：
-  * 从对话右侧栏打开时自动识别并严格锁死当前会话（顶部只读展示本会话名称，不能切去看其他会话）；左侧栏全局页支持按会话或「全部窗口」总览；
-  * 控制条内置 **「⚙ 设置」** 弹窗：可手动修改并持久化默认模型（保存于 `~/.ask-codex/config.json` / `~/.ask-dsh/config.json` / `~/.ask-workbuddy/config.json`，下一单立即生效，显式环境变量仍优先）；其中 `DSH 监控` 自动只读同步本机 DSH 提供商与模型目录，`WorkBuddy 监控` 自动只读同步本机 CodeBuddy 账号模型目录并标注积分倍率；
-  * 实时流顶部提供可折叠「派单提示词」卡片（带一键复制，老任务自动从对话日志补抓）、实时思考/命令流、Git 代码改动对比、Token/积分统计，以及「中止任务」与「发回对话续改」。
+* 打开方式：在 Antigravity 右侧栏点击 **`+`**（或左侧导航栏全屏入口），只需选择 **`Context Monitor`** 与 **`Ask 监控`** 两个面板即可覆盖全部监控需求。
+* **`Ask 监控`**（三合一）：
+  * 从对话右侧栏打开时自动定位当前最近活跃的会话窗口，顶部下拉框支持直接切换查看任意单个会话；左侧栏全局页额外提供「全部窗口（含外部终端）」总览；
+  * 任务下拉框按纯时间倒序混排 `[Codex]` / `[DSH]` / `[WorkBuddy]` 三引擎任务，左上角徽标随当前选中任务动态切换引擎名称与配色，仅在查看 `WorkBuddy` 任务时自动展开第 6 列「积分」统计；
+  * 控制条内置 **「⚙ 设置」** 弹窗：纵向分组集中管理 Codex / DSH / WorkBuddy 三套默认模型与思考强度（DSH 实时读取本机上游提供商与各模型思考档位，WorkBuddy 实时读取账号模型并标绿免费模型），保存时先完成三套全量校验再写入 `~/.ask-codex/config.json` / `~/.ask-dsh/config.json` / `~/.ask-workbuddy/config.json`，下一单立即生效，显式环境变量仍优先；
+  * 实时流顶部提供可折叠「派单提示词」卡片（带一键复制，老任务自动从对话日志补抓）、实时思考/命令流、Git 代码改动对比、Token/积分统计，以及二次确认「中止任务」。
 * **`Context Monitor`**：
-  * 纯手动刷新、零后台轮询、零上下文污染；会话侧边栏锁定本会话树（含子代理明细钻取），左侧全局入口保留跨会话切换与全局总览；
+  * 纯手动刷新、零后台轮询、零上下文污染；会话侧边栏默认定位当前活跃会话并支持顶部下拉框切换单个会话（含子代理明细钻取），左侧全局入口保留跨会话切换与全局总览；
   * 单对话页支持上下文阈值进度条（智能防撞刻度）、逐轮上下文/缓存命中曲线、缓存断崖标红、主对话 + 子代理聚合账单、5h/每周额度估算，以及与 `ask-codex` / `ask-dsh` / `ask-workbuddy` 严格一一对应的本对话双币种估费、积分统计与可展开逐笔明细；
   * 全局总览支持 `近 7 天 / 近 30 天 / 全部` 统计、每日图表、模型分布与三类排行榜。
 
@@ -95,18 +94,16 @@ ask-workbuddy --check
 ## 目录说明
 
 ```text
-├── install.mjs                   # 跨平台一键安装脚本（macOS / Windows / Linux）
+├── install.mjs                   # 跨平台一键安装脚本（macOS / Windows / Linux，升级自动清理旧三插件）
 ├── install.ps1                   # Windows PowerShell 安装入口
-├── install.sh                    # macOS / Linux 一键安装脚本（四件套 + 技能 + 命令）
+├── install.sh                    # macOS / Linux 一键安装脚本（ask-suite + Context Monitor + 技能 + 命令）
 ├── plugins/
-│   ├── ask-dsh/                  # ask-dsh 插件（含预编译 dist/ 与 .mjs/.cmd）
-│   ├── ask-codex/                # ask-codex 插件（含预编译 dist/ 与 .mjs/.cmd）
-│   ├── ask-workbuddy/            # ask-workbuddy 插件（含预编译 dist/ 与 .mjs/.cmd）
+│   ├── ask-suite/                # 三合一插件（ask-codex/ask-dsh/ask-workbuddy 技能 + Ask 监控预编译 dist/）
 │   └── agy-context-monitor/      # Context Monitor 插件（含预编译 dist/）
 ├── skills/
 │   └── gpt-prompt-architect/     # GPT 提示词编译技能
 ├── templates/
 │   └── GEMINI.md                 # AI 团队总指挥全局规则模板
-├── monitor-core/                 # Codex/DSH/WorkBuddy 侧栏看板源码与单元测试（可选自行重新构建）
+├── monitor-core/                 # Ask 监控统一看板源码与单元测试（可选自行重新构建）
 └── context-monitor/              # Context Monitor 源码、单测与接口契约（可选自行重新构建）
 ```

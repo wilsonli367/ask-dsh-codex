@@ -28808,6 +28808,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 // src/types.ts
+var MONITOR_TARGETS = ["codex", "dsh", "workbuddy"];
 var ALL_WINDOWS_ID = "__all__";
 
 // src/agy-windows.ts
@@ -28828,7 +28829,9 @@ var SNAPSHOT_PREFIX = "ask-monitor-agy-";
 var MAX_WINDOWS = 40;
 var LOG_TIME_MARGIN_MS = 3e5;
 var PROMPT_TIME_MARGIN_MS = 18e4;
+var RECENT_VIEW_TIE_MS = 5e3;
 var transcriptCache = /* @__PURE__ */ new Map();
+var annotationViewCache = /* @__PURE__ */ new Map();
 function defaultAntigravityDir() {
   return process.env.AGY_DATA_DIR || join(homedir(), ".gemini", "antigravity");
 }
@@ -28867,8 +28870,12 @@ function readConversations(antigravityDir) {
     }
     const db = new DatabaseSync(snapshotPath, { readOnly: true });
     try {
+      const cols = new Set(
+        db.prepare("PRAGMA table_info(conversation_summaries)").all().map((r2) => trimmed(r2.name))
+      );
+      const selectInputTime = cols.has("last_user_input_time") ? ", last_user_input_time" : "";
       const rows = db.prepare(
-        "SELECT conversation_id, title, last_modified_time, parent_conversation_id, nesting_depth, not_fully_idle FROM conversation_summaries"
+        `SELECT conversation_id, title, last_modified_time, parent_conversation_id, nesting_depth, not_fully_idle${selectInputTime} FROM conversation_summaries`
       ).all();
       for (const row of rows) {
         const id = trimmed(row.conversation_id);
@@ -28877,6 +28884,7 @@ function readConversations(antigravityDir) {
           title: trimmed(row.title),
           parentConversationId: trimmed(row.parent_conversation_id),
           lastModifiedMs: timestampMs(row.last_modified_time),
+          lastUserInputMs: cols.has("last_user_input_time") ? timestampMs(row.last_user_input_time) : void 0,
           isActive: row.not_fully_idle === 1 || /^(?:1|true)$/i.test(trimmed(row.not_fully_idle))
         });
       }
@@ -28955,24 +28963,25 @@ function matchCliTarget(word) {
 }
 function collectCommands(line, timestamp, commands) {
   if (!line.includes("ask-codex") && !line.includes("ask-dsh") && !line.includes("ask-workbuddy")) return;
-  const token = /[ \t\r]+|[;\n|&]+|[<>]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s'"\\;|&<>$`\n]|[^\s'"\\;|&<>]|\\)+/gy;
+  const token = /[ \t\r]+|\d*(<<<|<<-?|<>|[<>]&|>>|>\||&>>?|[<>])|[;\n|&]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s'"\\;|&<>$`\n]|[^\s'"\\;|&<>]|\\)+/gy;
   let words = [];
   let redirected = false;
+  let skipRedirectTarget = false;
+  let hasHeredoc = false;
   const record2 = () => {
-    if (redirected) return;
     let index = 0;
     if (words[index] === "env") index++;
     while (/^[A-Za-z_]\w*=/.test(words[index] ?? "")) index++;
     const direct = matchCliTarget(words[index] ?? "");
     if (direct) {
-      commands.push({ target: direct, timestamp, args: words.slice(index + 1) });
+      commands.push({ target: direct, timestamp, args: words.slice(index + 1), ...redirected ? { redirected: true } : {} });
       return;
     }
     const launcher = (words[index] ?? "").split(/[\\/]/).pop()?.replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
     if (launcher === "node" && index + 1 < words.length) {
       const viaNode = matchCliTarget(words[index + 1] ?? "");
       if (viaNode) {
-        commands.push({ target: viaNode, timestamp, args: words.slice(index + 2) });
+        commands.push({ target: viaNode, timestamp, args: words.slice(index + 2), ...redirected ? { redirected: true } : {} });
       }
     }
   };
@@ -28981,16 +28990,25 @@ function collectCommands(line, timestamp, commands) {
     const word = match[0];
     consumed += word.length;
     if (/^[ \t\r]/.test(word)) continue;
-    if (word === "<" && line[consumed] === "<") return;
-    if (word === "<" || word === ">") redirected = true;
-    else if (/^[;\n|&]/.test(word)) {
+    const operator = match[1];
+    if (operator) {
+      redirected = true;
+      skipRedirectTarget = true;
+      if (operator === "<<" || operator === "<<-") hasHeredoc = true;
+    } else if (/^[;\n|&]/.test(word)) {
       record2();
+      if (hasHeredoc && word === "\n") return;
       words = [];
       redirected = false;
+      skipRedirectTarget = false;
     } else {
       if (word.startsWith("#")) {
         record2();
         return;
+      }
+      if (skipRedirectTarget) {
+        skipRedirectTarget = false;
+        continue;
       }
       const value = word.replace(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s'"\\;|&<>$`\n])/g, (_2, single, double, escaped) => {
         if (single !== void 0) return single;
@@ -29056,8 +29074,47 @@ function compareIds(a, b) {
 function compareWindows(a, b) {
   return Number(b.isActive) - Number(a.isActive) || b.lastModifiedMs - a.lastModifiedMs || compareIds(a.conversationId, b.conversationId);
 }
+function readUserViewTimes(antigravityDir) {
+  const result = /* @__PURE__ */ new Map();
+  const dir = resolve(antigravityDir, "annotations");
+  let files;
+  try {
+    files = readdirSync(dir).filter((f2) => f2.endsWith(".pbtxt"));
+  } catch {
+    return result;
+  }
+  const present = /* @__PURE__ */ new Set();
+  for (const file2 of files) {
+    const id = file2.slice(0, -".pbtxt".length);
+    if (!id) continue;
+    const full = join(dir, file2);
+    present.add(full);
+    try {
+      const st = statSync(full);
+      if (!st.isFile() || st.size > 65536) continue;
+      const key = `${st.mtimeMs}:${st.size}:${st.ino}`;
+      const cached2 = annotationViewCache.get(full);
+      if (cached2?.key === key) {
+        if (cached2.viewMs > 0) result.set(id, cached2.viewMs);
+        continue;
+      }
+      const text = readFileSync(full, "utf8");
+      const m2 = /last_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)(?:\s+nanos\s*:\s*(\d+))?/.exec(text);
+      const viewMs = m2 ? Number(m2[1]) * 1e3 + Math.floor((Number(m2[2] || 0) || 0) / 1e6) : 0;
+      annotationViewCache.set(full, { key, viewMs: Number.isFinite(viewMs) ? viewMs : 0 });
+      if (viewMs > 0 && Number.isFinite(viewMs)) result.set(id, viewMs);
+    } catch {
+      annotationViewCache.delete(full);
+    }
+  }
+  for (const key of annotationViewCache.keys()) {
+    if (key.startsWith(dir + sep) && !present.has(key)) annotationViewCache.delete(key);
+  }
+  return result;
+}
 function readAntigravityWindows(antigravityDir = defaultAntigravityDir()) {
   const conversations = readConversations(antigravityDir);
+  const userViewTimes = readUserViewTimes(antigravityDir);
   const brainDir = resolve(antigravityDir, "brain");
   const transcripts = /* @__PURE__ */ new Map();
   const logIndex = /* @__PURE__ */ new Map();
@@ -29099,6 +29156,69 @@ function readAntigravityWindows(antigravityDir = defaultAntigravityDir()) {
     for (const child of visited) roots.set(child, root);
     return root;
   }
+  function matchRunningCommandAttribution(meta) {
+    if (meta.status !== "running" || !Number.isFinite(meta.startedAt)) return void 0;
+    const targetMode = trimmed(meta.mode).toLowerCase() || "work";
+    const metaWorkdir = trimmed(meta.workdir) ? normalizeLogPath(trimmed(meta.workdir)) ?? pathKey(resolve(trimmed(meta.workdir))) : void 0;
+    const normPrompt = (s) => s.replace(/\s+/g, " ").trim();
+    const rawMetaPrompt = trimmed(meta.prompt);
+    const metaPrompt = normPrompt(rawMetaPrompt);
+    const hasShellExpansion = (s) => /[$`]/.test(s);
+    const matchesPrompt = (rawCmdPrompt, cmdPrompt) => {
+      if (!metaPrompt || !cmdPrompt) return false;
+      if (metaPrompt === cmdPrompt) return true;
+      return targetMode === "review" && (rawMetaPrompt.startsWith(`${rawCmdPrompt}
+
+\u4F60\u662F\u7EC8\u5BA1`) || metaPrompt.startsWith(`${cmdPrompt} \u4F60\u662F\u7EC8\u5BA1`));
+    };
+    const plausibleRoots = /* @__PURE__ */ new Set();
+    const candidates = [];
+    for (const [id, transcript] of transcripts.entries()) {
+      for (const cmd of transcript.commands) {
+        if (cmd.target !== meta.target) continue;
+        const distance = Math.abs(cmd.timestamp - meta.startedAt);
+        if (distance > LOG_TIME_MARGIN_MS) continue;
+        const root = resolveRoot(id);
+        const shape = cmd.redirected ? void 0 : parseCommandShape(cmd.args);
+        if (!shape) {
+          plausibleRoots.add(root);
+          continue;
+        }
+        if (shape.mode !== targetMode) continue;
+        let workdirMatched = false;
+        if (shape.workdir) {
+          if (hasShellExpansion(shape.workdir)) {
+            plausibleRoots.add(root);
+            continue;
+          }
+          if (metaWorkdir && (isAbsolute(shape.workdir) || /^[A-Za-z]:[\\/]/.test(shape.workdir))) {
+            const cmdDir = normalizeLogPath(shape.workdir) ?? pathKey(resolve(shape.workdir));
+            if (cmdDir !== metaWorkdir) continue;
+            workdirMatched = true;
+          }
+        }
+        const rawCmdPrompt = shape.prompt ? shape.prompt.trim() : "";
+        const cmdPrompt = normPrompt(rawCmdPrompt);
+        let promptMatched = false;
+        if (metaPrompt) {
+          if (!cmdPrompt || hasShellExpansion(rawCmdPrompt)) {
+            plausibleRoots.add(root);
+            continue;
+          }
+          if (!matchesPrompt(rawCmdPrompt, cmdPrompt)) continue;
+          promptMatched = true;
+        }
+        plausibleRoots.add(root);
+        candidates.push({ id, root, promptMatched, workdirMatched, distance });
+      }
+    }
+    if (plausibleRoots.size !== 1 || !candidates.length) return void 0;
+    candidates.sort(
+      (a, b) => Number(b.workdirMatched) - Number(a.workdirMatched) || a.distance - b.distance || compareIds(a.id, b.id)
+    );
+    const chosen = candidates[0];
+    return { conversationId: chosen.id, rootConversationId: chosen.root, fromSubagent: chosen.id !== chosen.root };
+  }
   function resolveAttribution(meta) {
     const directId = trimmed(meta.agyConversationId);
     const declaredRoot = trimmed(meta.agyRootConversationId);
@@ -29108,7 +29228,7 @@ function readAntigravityWindows(antigravityDir = defaultAntigravityDir()) {
     }
     const logPath = normalizeLogPath(trimmed(meta.logPath));
     const candidates = logPath ? logIndex.get(logPath) : void 0;
-    if (!candidates) return void 0;
+    if (!candidates) return matchRunningCommandAttribution(meta);
     const ranked = candidates.map((id2) => {
       const transcript = transcripts.get(id2);
       const { earliestTurnMs, latestTurnMs, modifiedMs } = transcript;
@@ -29148,11 +29268,34 @@ function readAntigravityWindows(antigravityDir = defaultAntigravityDir()) {
       const window2 = windows.get(id);
       if (!window2) continue;
       window2.runCount++;
-      if (!conversations.has(id) && !transcripts.has(id)) {
+      if (Number.isFinite(meta.startedAt)) {
         window2.lastModifiedMs = Math.max(window2.lastModifiedMs, meta.startedAt);
       }
     }
-    const sorted = [...windows.values()].sort(compareWindows);
+    let maxUserViewMs = 0;
+    const rankMeta = /* @__PURE__ */ new Map();
+    for (const id of windows.keys()) {
+      const viewMs = userViewTimes.get(id) ?? 0;
+      const inputMs = conversations.get(id)?.lastUserInputMs ?? 0;
+      if (viewMs > maxUserViewMs) maxUserViewMs = viewMs;
+      rankMeta.set(id, { lastUserViewMs: viewMs, lastUserInputMs: inputMs });
+    }
+    const isRecentlyViewed = (id) => {
+      if (maxUserViewMs <= 0) return false;
+      const viewMs = rankMeta.get(id)?.lastUserViewMs ?? 0;
+      return viewMs > 0 && maxUserViewMs - viewMs <= RECENT_VIEW_TIE_MS;
+    };
+    const sorted = [...windows.values()].sort((a, b) => {
+      const recentViewDiff = Number(isRecentlyViewed(b.conversationId)) - Number(isRecentlyViewed(a.conversationId));
+      if (recentViewDiff) return recentViewDiff;
+      const ra = rankMeta.get(a.conversationId);
+      const rb = rankMeta.get(b.conversationId);
+      const inputDiff = (rb?.lastUserInputMs ?? 0) - (ra?.lastUserInputMs ?? 0);
+      if (inputDiff) return inputDiff;
+      const rawViewDiff = (rb?.lastUserViewMs ?? 0) - (ra?.lastUserViewMs ?? 0);
+      if (rawViewDiff) return rawViewDiff;
+      return compareWindows(a, b);
+    });
     const defaultWindowId = sorted[0]?.conversationId ?? ALL_WINDOWS_ID;
     const activeWindowId = requestedWindowId || defaultWindowId;
     const pinned = sorted.filter((window2) => window2.runCount > 0 || window2.conversationId === activeWindowId);
@@ -29215,7 +29358,7 @@ function recoverPromptFromTranscript(conversationId, target, mode, startedAt, an
   let nearestPrompt;
   let nearestDistance = PROMPT_TIME_MARGIN_MS;
   for (const command of transcript?.commands ?? []) {
-    if (command.target !== target) continue;
+    if (command.redirected || command.target !== target) continue;
     const distance = Math.abs(command.timestamp - startedAt);
     if (distance > nearestDistance || nearestPrompt && distance === nearestDistance) continue;
     const shape = parseCommandShape(command.args);
@@ -29234,6 +29377,7 @@ function recoverPromptFromTranscript(conversationId, target, mode, startedAt, an
 // src/config-store.ts
 import { randomUUID } from "node:crypto";
 import {
+  accessSync,
   chmodSync as chmodSync2,
   closeSync,
   constants,
@@ -29246,6 +29390,7 @@ import {
   readSync,
   realpathSync as realpathSync4,
   renameSync,
+  rmdirSync,
   rmSync as rmSync2,
   unlinkSync,
   writeFileSync as writeFileSync2
@@ -29473,8 +29618,12 @@ function isPidAlive(pid) {
     return err?.code === "EPERM";
   }
 }
+var STARTUP_PID_GRACE_MS = 15e3;
 function reconcileMetaStatus(meta) {
   if (meta.status !== "running") return meta.status;
+  if (meta.pid === 0 && Number.isFinite(meta.startedAt) && Date.now() - meta.startedAt < STARTUP_PID_GRACE_MS && meta.startedAt <= Date.now() + 6e4) {
+    return "running";
+  }
   return isPidAlive(meta.pid) ? "running" : "aborted";
 }
 function classifyTool(tool) {
@@ -29997,6 +30146,30 @@ function parseEventsByTarget(target, jsonlText, meta) {
 
 // src/runs-store.ts
 var SAFE_ID = /^[A-Za-z0-9._-]+$/;
+var MAX_PARSED_RUN_CACHE = 500;
+var MAX_PARSED_RUN_CACHE_BYTES = 16 * 1024 * 1024;
+var parsedRunCache = /* @__PURE__ */ new Map();
+var parsedRunCacheBytes = 0;
+function estimateParsedBytes(parsed) {
+  return Buffer.byteLength(JSON.stringify(parsed), "utf8");
+}
+function setParsedRunCache(fileReal, key, parsed) {
+  const prev = parsedRunCache.get(fileReal);
+  if (prev) {
+    parsedRunCacheBytes -= prev.bytes;
+    parsedRunCache.delete(fileReal);
+  }
+  const bytes = estimateParsedBytes(parsed);
+  if (bytes > MAX_PARSED_RUN_CACHE_BYTES) return;
+  while (parsedRunCache.size >= MAX_PARSED_RUN_CACHE || parsedRunCacheBytes + bytes > MAX_PARSED_RUN_CACHE_BYTES && parsedRunCache.size > 0) {
+    const oldest = parsedRunCache.entries().next().value;
+    if (!oldest) break;
+    parsedRunCacheBytes -= oldest[1].bytes;
+    parsedRunCache.delete(oldest[0]);
+  }
+  parsedRunCache.set(fileReal, { key, bytes, parsed });
+  parsedRunCacheBytes += bytes;
+}
 function defaultBaseDir(target) {
   if (target === "dsh") {
     return process.env.ASK_DSH_HOME || join3(homedir2(), ".ask-dsh");
@@ -30069,7 +30242,7 @@ function buildSummary(target, meta, parsed, attribution) {
     elapsedMs,
     stepCount: parsed.stepCount,
     currentStepLabel: status === "running" ? parsed.currentStepLabel || "\u8FD0\u884C\u4E2D" : status === "completed" ? "\u5DF2\u5B8C\u6210" : status === "aborted" ? "\u5DF2\u4E2D\u6B62" : "\u6267\u884C\u5931\u8D25",
-    usage: parsed.usage,
+    usage: { ...parsed.usage },
     ...attribution
   };
 }
@@ -30100,7 +30273,10 @@ function createRunView(target, {
   const index = readAntigravityWindows(antigravityDir);
   const indexedRuns = readRunMetas(target, baseDir, runsDir).map((meta) => ({
     meta,
-    attribution: index.resolveAttribution(meta)
+    attribution: index.resolveAttribution(meta),
+    target,
+    baseDir,
+    runsDir
   }));
   const matchedRun = preferRunWindow && runId ? indexedRuns.find(({ meta }) => meta.runId === runId) : void 0;
   const runWindow = matchedRun ? matchedRun.attribution?.rootConversationId ?? ALL_WINDOWS_ID : void 0;
@@ -30116,14 +30292,76 @@ function createRunView(target, {
     requested && requested !== ALL_WINDOWS_ID ? resolveRequestedRoot(requested) : requested
   );
   const scoped = indexedRuns.filter(({ attribution }) => activeWindowId === ALL_WINDOWS_ID || attribution?.rootConversationId === activeWindowId);
-  return { baseDir, antigravityDir, runsDir, scoped, windows, activeWindowId, windowRequested: Boolean(requested) };
+  return { baseDir, antigravityDir, runsDir, indexedRuns, scoped, windows, activeWindowId, windowRequested: Boolean(requested) };
+}
+function createAllRunView({
+  baseDirs,
+  antigravityDir = defaultAntigravityDir(),
+  windowId,
+  runId,
+  runTarget,
+  preferRunWindow
+}) {
+  const index = readAntigravityWindows(antigravityDir);
+  const indexedRuns = [];
+  for (const target of MONITOR_TARGETS) {
+    const baseDir = baseDirs?.[target] ?? defaultBaseDir(target);
+    const runsDir = runsDirOf(baseDir);
+    for (const meta of readRunMetas(target, baseDir, runsDir)) {
+      indexedRuns.push({
+        meta,
+        attribution: index.resolveAttribution(meta),
+        target,
+        baseDir,
+        runsDir
+      });
+    }
+  }
+  const matchedRun = preferRunWindow && runId ? indexedRuns.find(({ meta }) => meta.runId === runId && (!runTarget || meta.target === runTarget)) : void 0;
+  const runWindow = matchedRun ? matchedRun.attribution?.rootConversationId ?? ALL_WINDOWS_ID : void 0;
+  const requested = windowId?.trim() || runWindow;
+  const resolveRequestedRoot = (id) => {
+    const fromDb = index.resolveRoot(id);
+    if (fromDb !== id) return fromDb;
+    const fromMeta = indexedRuns.find(({ meta }) => typeof meta.agyConversationId === "string" && meta.agyConversationId.trim() === id && typeof meta.agyRootConversationId === "string" && meta.agyRootConversationId.trim())?.attribution?.rootConversationId;
+    return fromMeta || fromDb;
+  };
+  const { windows, activeWindowId } = index.windowOptions(
+    indexedRuns,
+    requested && requested !== ALL_WINDOWS_ID ? resolveRequestedRoot(requested) : requested
+  );
+  const scoped = indexedRuns.filter(({ attribution }) => activeWindowId === ALL_WINDOWS_ID || attribution?.rootConversationId === activeWindowId);
+  return { antigravityDir, indexedRuns, scoped, windows, activeWindowId, windowRequested: Boolean(requested) };
 }
 function parseRun(target, { meta }, runsDir) {
-  const eventsText = readTextWithinDir(runsDir, join3(runsDir, meta.runId + ".events.jsonl"));
-  return parseEventsByTarget(target, eventsText, meta);
+  const candidatePath = join3(runsDir, meta.runId + ".events.jsonl");
+  try {
+    if (isRealDir(runsDir)) {
+      const rootReal = realpathSync3(runsDir);
+      const lst = lstatSync2(candidatePath);
+      if (!lst.isSymbolicLink() && lst.isFile()) {
+        const fileReal = realpathSync3(candidatePath);
+        if (isWithinDir(rootReal, fileReal)) {
+          const key = `${target}|${meta.status}|${meta.sessionId || ""}|${meta.workdir || ""}|${lst.mtimeMs}|${lst.size}|${lst.ino}`;
+          const cached2 = parsedRunCache.get(fileReal);
+          if (cached2?.key === key) {
+            parsedRunCache.delete(fileReal);
+            parsedRunCache.set(fileReal, cached2);
+            return cached2.parsed;
+          }
+          const eventsText = readFileSync3(fileReal, "utf8");
+          const parsed = parseEventsByTarget(target, eventsText, meta);
+          setParsedRunCache(fileReal, key, parsed);
+          return parsed;
+        }
+      }
+    }
+  } catch {
+  }
+  return parseEventsByTarget(target, "", meta);
 }
-function listSummaries(target, view) {
-  const summaries = view.scoped.map((entry) => buildSummary(target, entry.meta, parseRun(target, entry, view.runsDir), entry.attribution));
+function listSummaries(view) {
+  const summaries = view.scoped.map((entry) => buildSummary(entry.target, entry.meta, parseRun(entry.target, entry, entry.runsDir), entry.attribution));
   return summaries.sort((a, b) => {
     if (view.activeWindowId === ALL_WINDOWS_ID) {
       const runningFirst = Number(b.status === "running") - Number(a.status === "running");
@@ -30132,21 +30370,28 @@ function listSummaries(target, view) {
     return b.startedAt - a.startedAt;
   });
 }
-async function readDetail(target, view, runId, orderedRuns) {
+async function readDetail(view, runId, orderedRuns, runTarget) {
   let chosen;
   if (runId || orderedRuns || view.activeWindowId === ALL_WINDOWS_ID) {
-    const chosenId = runId || (orderedRuns ?? listSummaries(target, view))[0]?.runId;
-    chosen = view.scoped.find(({ meta: meta2 }) => meta2.runId === chosenId);
+    const firstSummary = runId ? void 0 : orderedRuns?.[0] ?? listSummaries(view)[0];
+    const chosenId = runId || firstSummary?.runId;
+    const chosenTarget = runId ? runTarget : firstSummary?.target;
+    if (chosenId) {
+      chosen = view.scoped.find(({ meta }) => meta.runId === chosenId && (!chosenTarget || meta.target === chosenTarget));
+    }
   } else {
     chosen = view.scoped.reduce((latest, entry) => !latest || entry.meta.startedAt > latest.meta.startedAt ? entry : latest, void 0);
   }
   if (!chosen) return null;
-  const { meta, attribution } = chosen;
-  const parsed = parseRun(target, chosen, view.runsDir);
+  return readLocatedDetail(view, chosen);
+}
+async function readLocatedDetail(view, chosen) {
+  const { meta, attribution, target, baseDir } = chosen;
+  const parsed = parseRun(target, chosen, chosen.runsDir);
   const summary = buildSummary(target, meta, parsed, attribution);
   let finalText = parsed.finalText;
   if (!finalText && meta.outPath) {
-    finalText = readTextWithinDir(resolve2(view.baseDir), meta.outPath).trim();
+    finalText = readTextWithinDir(resolve2(baseDir), meta.outPath).trim();
   }
   const metaPrompt = typeof meta.prompt === "string" ? meta.prompt.trim() : "";
   const conversationId = attribution?.conversationId || attribution?.rootConversationId;
@@ -30154,29 +30399,64 @@ async function readDetail(target, view, runId, orderedRuns) {
   const diff = summary.workdir ? await collectWorkdirDiff(summary.workdir) : { isGitRepo: false, files: [], totalFiles: 0, truncated: false };
   return {
     summary,
-    timeline: parsed.timeline,
+    timeline: parsed.timeline.map((item) => ({ ...item })),
     ...prompt ? { prompt, promptSource: metaPrompt ? "meta" : "transcript" } : {},
     finalText,
     diff
   };
 }
+function findOtherRunningRun(view, scopedRuns) {
+  if (view.activeWindowId === ALL_WINDOWS_ID) return void 0;
+  if (scopedRuns.some((r2) => r2.status === "running")) return void 0;
+  let newestAttributed;
+  let newestExternal;
+  for (const entry of view.indexedRuns) {
+    if (entry.attribution?.rootConversationId === view.activeWindowId) continue;
+    if (reconcileMetaStatus(entry.meta) !== "running") continue;
+    const parsed = parseRun(entry.target, entry, entry.runsDir);
+    if (parsed.derivedStatus && !isPidAlive(entry.meta.pid)) continue;
+    if (entry.attribution?.rootConversationId) {
+      if (!newestAttributed || entry.meta.startedAt > newestAttributed.meta.startedAt) {
+        newestAttributed = entry;
+      }
+    } else if (!newestExternal || entry.meta.startedAt > newestExternal.meta.startedAt) {
+      newestExternal = entry;
+    }
+  }
+  const newest = newestAttributed ?? newestExternal;
+  if (!newest) return void 0;
+  const windowId = newest.attribution?.rootConversationId ?? ALL_WINDOWS_ID;
+  const matchedWin = windowId !== ALL_WINDOWS_ID ? view.windows.find((w2) => w2.conversationId === windowId) : void 0;
+  const windowTitle = windowId === ALL_WINDOWS_ID ? "\u5916\u90E8/\u672A\u5F52\u5C5E" : matchedWin?.title || windowId.slice(0, 8);
+  return {
+    target: newest.meta.target,
+    runId: newest.meta.runId,
+    windowId,
+    windowTitle,
+    mode: newest.meta.mode || "work",
+    workdir: newest.meta.workdir || "",
+    startedAt: newest.meta.startedAt
+  };
+}
 async function getMonitorSnapshot(target, options = {}) {
-  const view = createRunView(target, options);
-  const runs = listSummaries(target, view);
+  const view = target === "all" ? createAllRunView(options) : createRunView(target, options);
+  const runs = listSummaries(view);
   const limit = options.limit ?? 30;
-  const detail = options.includeDetail === false ? void 0 : await readDetail(target, view, options.runId, runs);
+  const detail = options.includeDetail === false ? void 0 : await readDetail(view, options.runId, runs, target === "all" ? options.runTarget : void 0);
   const pagedRuns = runs.slice(0, limit);
-  if (detail && !pagedRuns.some((r2) => r2.runId === detail.summary.runId)) {
+  if (detail && !pagedRuns.some((r2) => r2.runId === detail.summary.runId && r2.target === detail.summary.target)) {
     if (pagedRuns.length >= limit && pagedRuns.length > 0) pagedRuns[pagedRuns.length - 1] = detail.summary;
     else pagedRuns.push(detail.summary);
   }
+  const otherRunningRun = findOtherRunningRun(view, runs);
   return {
     target,
     runs: pagedRuns,
     ...options.includeDetail === false ? {} : { detail },
     windows: view.windows,
     activeWindowId: view.activeWindowId,
-    explicitWindow: options.explicitWindow ?? view.windowRequested
+    explicitWindow: options.explicitWindow ?? view.windowRequested,
+    ...otherRunningRun ? { otherRunningRun } : {}
   };
 }
 function extractExeBaseName(raw) {
@@ -30398,6 +30678,8 @@ function persistAbortedMetaIfRunning(runsDir, metaPath, runId, target) {
 // src/config-store.ts
 var SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 var EFFORTS = /* @__PURE__ */ new Set(["low", "medium", "high", "xhigh"]);
+var DSH_EFFORT_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+var DSH_EFFORTS = new Set(DSH_EFFORT_ORDER);
 var WORKBUDDY_EFFORTS = /* @__PURE__ */ new Set([
   "minimal",
   "low",
@@ -30417,7 +30699,16 @@ function getDefaultConfig(target) {
   if (target === "workbuddy") {
     return { workModel: "hy4flash-free", reviewModel: "hy4flash-free", effort: "high" };
   }
-  return { workModel: "deepseek-v4.1-flash", reviewModel: "deepseek-v4-pro", provider: "", workProvider: "", reviewProvider: "" };
+  return {
+    workModel: "deepseek-v4.1-flash",
+    reviewModel: "deepseek-v4-pro",
+    provider: "",
+    workProvider: "",
+    reviewProvider: "",
+    effort: "",
+    workEffort: "",
+    reviewEffort: ""
+  };
 }
 function isSafeName(value) {
   return typeof value === "string" && SAFE_NAME.test(value);
@@ -30427,6 +30718,15 @@ function isProvider(value) {
 }
 function isEffort(value) {
   return EFFORTS.has(value);
+}
+function isDshEffort(value) {
+  return DSH_EFFORTS.has(value);
+}
+function isDshEffortSetting(value) {
+  return value === "" || isDshEffort(value);
+}
+function normalizeDshEffortInput(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : value;
 }
 function fields(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -30453,7 +30753,28 @@ function validateAndNormalizeConfig(target, input) {
   const reviewProvider = raw.reviewProvider === void 0 ? provider : raw.reviewProvider;
   if (!isProvider(workProvider)) throw new Error("\u5DE5\u4F5C\u670D\u52A1\u5546\u540D\u79F0\u5305\u542B\u975E\u6CD5\u5B57\u7B26\u6216\u8D85\u8FC7 120 \u4E2A\u5B57\u7B26\u3002");
   if (!isProvider(reviewProvider)) throw new Error("\u5BA1\u67E5\u670D\u52A1\u5546\u540D\u79F0\u5305\u542B\u975E\u6CD5\u5B57\u7B26\u6216\u8D85\u8FC7 120 \u4E2A\u5B57\u7B26\u3002");
-  return { workModel, reviewModel, provider: workProvider, workProvider, reviewProvider };
+  const effort = raw.effort === void 0 ? "" : normalizeDshEffortInput(raw.effort);
+  if (!isDshEffortSetting(effort)) {
+    throw new Error("\u601D\u8003\u5F3A\u5EA6\u5FC5\u987B\u4E3A\u7A7A\uFF08\u81EA\u52A8\uFF09\u6216 off\u3001minimal\u3001low\u3001medium\u3001high\u3001xhigh\u3001max\u3002");
+  }
+  const workEffort = raw.workEffort === void 0 ? effort : normalizeDshEffortInput(raw.workEffort);
+  const reviewEffort = raw.reviewEffort === void 0 ? effort : normalizeDshEffortInput(raw.reviewEffort);
+  if (!isDshEffortSetting(workEffort)) {
+    throw new Error("\u5DE5\u4F5C\u601D\u8003\u5F3A\u5EA6\u5FC5\u987B\u4E3A\u7A7A\uFF08\u81EA\u52A8\uFF09\u6216 off\u3001minimal\u3001low\u3001medium\u3001high\u3001xhigh\u3001max\u3002");
+  }
+  if (!isDshEffortSetting(reviewEffort)) {
+    throw new Error("\u5BA1\u67E5\u601D\u8003\u5F3A\u5EA6\u5FC5\u987B\u4E3A\u7A7A\uFF08\u81EA\u52A8\uFF09\u6216 off\u3001minimal\u3001low\u3001medium\u3001high\u3001xhigh\u3001max\u3002");
+  }
+  return {
+    workModel,
+    reviewModel,
+    provider: workProvider,
+    workProvider,
+    reviewProvider,
+    effort: workEffort,
+    workEffort,
+    reviewEffort
+  };
 }
 function statIfExists(path) {
   try {
@@ -30520,12 +30841,21 @@ function loadConfig(target, baseDir = defaultBaseDir(target)) {
   const workProvider = raw.workProvider === void 0 ? provider : raw.workProvider;
   const reviewProvider = raw.reviewProvider === void 0 ? provider : raw.reviewProvider;
   const finalWorkProvider = isProvider(workProvider) ? workProvider : "";
+  const rawEffort = normalizeDshEffortInput(raw.effort);
+  const baseEffort = isDshEffortSetting(rawEffort) ? rawEffort : "";
+  const rawWorkEffort = raw.workEffort === void 0 ? baseEffort : normalizeDshEffortInput(raw.workEffort);
+  const rawReviewEffort = raw.reviewEffort === void 0 ? baseEffort : normalizeDshEffortInput(raw.reviewEffort);
+  const finalWorkEffort = isDshEffortSetting(rawWorkEffort) ? rawWorkEffort : "";
+  const finalReviewEffort = isDshEffortSetting(rawReviewEffort) ? rawReviewEffort : "";
   return {
     workModel,
     reviewModel,
     provider: finalWorkProvider,
     workProvider: finalWorkProvider,
-    reviewProvider: isProvider(reviewProvider) ? reviewProvider : ""
+    reviewProvider: isProvider(reviewProvider) ? reviewProvider : "",
+    effort: finalWorkEffort,
+    workEffort: finalWorkEffort,
+    reviewEffort: finalReviewEffort
   };
 }
 function canonicalizePath(targetPath) {
@@ -30585,8 +30915,9 @@ function isSameDir(candidate, protectedRoot) {
     return false;
   }
 }
-function protectedNativeDirs(clientHomeDir) {
+function protectedNativeDirs(clientHomeDirs) {
   const home = homedir3();
+  const extraDirs = typeof clientHomeDirs === "string" ? [clientHomeDirs] : clientHomeDirs ?? [];
   const raw = [
     join4(home, ".gemini", "antigravity"),
     defaultAntigravityDir(),
@@ -30598,7 +30929,7 @@ function protectedNativeDirs(clientHomeDir) {
     process.env.CODEBUDDY_HOME,
     join4(home, ".workbuddy"),
     join4(home, ".workbuddy-ai"),
-    clientHomeDir
+    ...extraDirs
   ];
   const homePath = canonicalizePath(home);
   const subtrees = /* @__PURE__ */ new Set();
@@ -30614,8 +30945,8 @@ function protectedNativeDirs(clientHomeDir) {
   }
   return { subtrees: [...subtrees], exactOnly: [...exactOnly] };
 }
-function assertNotProtectedDir(directory, clientHomeDir) {
-  const { subtrees, exactOnly } = protectedNativeDirs(clientHomeDir);
+function assertNotProtectedDir(directory, clientHomeDirs) {
+  const { subtrees, exactOnly } = protectedNativeDirs(clientHomeDirs);
   for (const root of subtrees) {
     if (isInsideDir(directory, root)) {
       throw new Error("\u62D2\u7EDD\u5199\u5165\u6216\u4FEE\u6539\u53D7\u4FDD\u62A4\u7684\u539F\u751F\u914D\u7F6E\u76EE\u5F55\u3002");
@@ -30627,23 +30958,24 @@ function assertNotProtectedDir(directory, clientHomeDir) {
     }
   }
 }
-function assertWritableConfigPath(directory, configPath, clientHomeDir) {
-  assertNotProtectedDir(directory, clientHomeDir);
+function assertWritableConfigPath(directory, configPath, clientHomeDirs) {
+  assertNotProtectedDir(directory, clientHomeDirs);
   if (!lstatSync3(directory).isDirectory()) throw new Error("\u914D\u7F6E\u76EE\u5F55\u5FC5\u987B\u662F\u771F\u5B9E\u76EE\u5F55\u3002");
   const cfgStat = statIfExists(configPath);
   if (cfgStat?.isSymbolicLink()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u4E0D\u80FD\u662F\u7B26\u53F7\u94FE\u63A5\u3002");
   if (cfgStat && !cfgStat.isFile()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u8DEF\u5F84\u5FC5\u987B\u662F\u666E\u901A\u6587\u4EF6\u3002");
 }
-function saveConfig(target, input, baseDir = defaultBaseDir(target), clientHomeDir) {
+function saveConfig(target, input, baseDir = defaultBaseDir(target), clientHomeDir, extraProtectedDirs) {
   const config2 = validateAndNormalizeConfig(target, input);
   const directory = resolve3(baseDir);
   const configPath = join4(directory, "config.json");
-  assertNotProtectedDir(directory, clientHomeDir);
+  const protectedHomes = extraProtectedDirs ? [clientHomeDir, ...extraProtectedDirs] : clientHomeDir;
+  assertNotProtectedDir(directory, protectedHomes);
   const existingDir = statIfExists(directory);
   if (!existingDir) {
     mkdirSync2(directory, { recursive: true, mode: 448 });
   }
-  assertWritableConfigPath(directory, configPath, clientHomeDir);
+  assertWritableConfigPath(directory, configPath, protectedHomes);
   const tempPath = join4(directory, `.config.tmp.${process.pid}.${randomUUID()}`);
   const fd = openSync(tempPath, "wx", 384);
   try {
@@ -30653,17 +30985,18 @@ function saveConfig(target, input, baseDir = defaultBaseDir(target), clientHomeD
       closeSync(fd);
     }
     if (process.platform !== "win32") chmodSync2(tempPath, 384);
-    assertWritableConfigPath(directory, configPath, clientHomeDir);
+    assertWritableConfigPath(directory, configPath, protectedHomes);
     renameSync(tempPath, configPath);
   } finally {
     rmSync2(tempPath, { force: true });
   }
   return configPayload(target, config2, baseDir, clientHomeDir);
 }
-function resetConfig(target, baseDir = defaultBaseDir(target), clientHomeDir) {
+function resetConfig(target, baseDir = defaultBaseDir(target), clientHomeDir, extraProtectedDirs) {
   const directory = resolve3(baseDir);
   const configPath = join4(directory, "config.json");
-  assertNotProtectedDir(directory, clientHomeDir);
+  const protectedHomes = extraProtectedDirs ? [clientHomeDir, ...extraProtectedDirs] : clientHomeDir;
+  assertNotProtectedDir(directory, protectedHomes);
   const dirStat = statIfExists(directory);
   if (dirStat) {
     if (!dirStat.isDirectory()) throw new Error("\u914D\u7F6E\u76EE\u5F55\u5FC5\u987B\u662F\u771F\u5B9E\u76EE\u5F55\u3002");
@@ -30679,6 +31012,280 @@ function resetConfig(target, baseDir = defaultBaseDir(target), clientHomeDir) {
     }
   }
   return configPayload(target, getDefaultConfig(target), baseDir, clientHomeDir);
+}
+var TARGET_LABELS = {
+  codex: "Codex",
+  dsh: "DSH",
+  workbuddy: "WorkBuddy"
+};
+function targetConfigError(target, detail) {
+  return new Error(`${TARGET_LABELS[target]} \u914D\u7F6E\u65E0\u6548\uFF1A${detail}`);
+}
+function precheckConfigWrite(target, input, baseDir, allClientHomeDirs) {
+  let config2;
+  try {
+    config2 = validateAndNormalizeConfig(target, input);
+  } catch (error40) {
+    throw targetConfigError(target, error40 instanceof Error ? error40.message : String(error40));
+  }
+  const directory = resolve3(baseDir);
+  const configPath = join4(directory, "config.json");
+  try {
+    assertNotProtectedDir(directory, allClientHomeDirs);
+    const dirStat = statIfExists(directory);
+    if (dirStat) {
+      if (!dirStat.isDirectory()) throw new Error("\u914D\u7F6E\u76EE\u5F55\u5FC5\u987B\u662F\u771F\u5B9E\u76EE\u5F55\u3002");
+      const cfgStat = statIfExists(configPath);
+      if (cfgStat) {
+        if (cfgStat.isSymbolicLink()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u4E0D\u80FD\u662F\u7B26\u53F7\u94FE\u63A5\u3002");
+        if (!cfgStat.isFile()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u8DEF\u5F84\u5FC5\u987B\u662F\u666E\u901A\u6587\u4EF6\u3002");
+      }
+    }
+  } catch (error40) {
+    throw targetConfigError(target, error40 instanceof Error ? error40.message : String(error40));
+  }
+  return { target, config: config2, directory, configPath };
+}
+function precheckResetConfig(target, baseDir, allClientHomeDirs) {
+  const directory = resolve3(baseDir);
+  const configPath = join4(directory, "config.json");
+  try {
+    assertNotProtectedDir(directory, allClientHomeDirs);
+    const dirStat = statIfExists(directory);
+    if (!dirStat) {
+      return { target, directory, configPath, directoryExists: false, configExists: false };
+    }
+    if (!dirStat.isDirectory()) throw new Error("\u914D\u7F6E\u76EE\u5F55\u5FC5\u987B\u662F\u771F\u5B9E\u76EE\u5F55\u3002");
+    const cfgStat = statIfExists(configPath);
+    if (cfgStat) {
+      if (cfgStat.isSymbolicLink()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u4E0D\u80FD\u662F\u7B26\u53F7\u94FE\u63A5\u3002");
+      if (!cfgStat.isFile()) throw new Error("\u914D\u7F6E\u6587\u4EF6\u8DEF\u5F84\u5FC5\u987B\u662F\u666E\u901A\u6587\u4EF6\u3002");
+    }
+    return {
+      target,
+      directory,
+      configPath,
+      directoryExists: true,
+      configExists: Boolean(cfgStat)
+    };
+  } catch (error40) {
+    throw targetConfigError(target, error40 instanceof Error ? error40.message : String(error40));
+  }
+}
+function assertDistinctTargetDirs(items) {
+  for (let i = 0; i < items.length; i++) {
+    for (let j2 = i + 1; j2 < items.length; j2++) {
+      if (isSameDir(items[i].directory, items[j2].directory)) {
+        throw new Error(
+          `\u4E09\u5F15\u64CE\u914D\u7F6E\u76EE\u5F55\u4E0D\u80FD\u91CD\u5408\uFF1A${TARGET_LABELS[items[i].target]} \u4E0E ${TARGET_LABELS[items[j2].target]} \u6307\u5411\u540C\u4E00\u76EE\u5F55\u3002`
+        );
+      }
+    }
+  }
+}
+function getAllConfigPayload(baseDirs, clientHomeDirs) {
+  const payloadFor = (target) => getConfigPayload(
+    target,
+    baseDirs?.[target] ?? defaultBaseDir(target),
+    clientHomeDirs?.[target]
+  );
+  return {
+    target: "all",
+    configs: {
+      codex: payloadFor("codex"),
+      dsh: payloadFor("dsh"),
+      workbuddy: payloadFor("workbuddy")
+    }
+  };
+}
+function saveAllConfig(input, baseDirs, clientHomeDirs) {
+  const allClientHomeDirs = MONITOR_TARGETS.map((target) => clientHomeDirs?.[target]);
+  const targetsToSave = MONITOR_TARGETS.filter((target) => input?.[target] !== void 0);
+  if (targetsToSave.length === 0) {
+    return getAllConfigPayload(baseDirs, clientHomeDirs);
+  }
+  const allResolvedDirs = MONITOR_TARGETS.map((target) => ({
+    target,
+    directory: resolve3(baseDirs?.[target] ?? defaultBaseDir(target))
+  }));
+  const prepared = targetsToSave.map((target) => precheckConfigWrite(
+    target,
+    input[target],
+    baseDirs?.[target] ?? defaultBaseDir(target),
+    allClientHomeDirs
+  ));
+  assertDistinctTargetDirs(allResolvedDirs);
+  const staged = [];
+  try {
+    for (const item of prepared) {
+      let createdDir = false;
+      try {
+        const existingDir = statIfExists(item.directory);
+        if (!existingDir) {
+          mkdirSync2(item.directory, { recursive: true, mode: 448 });
+          createdDir = true;
+        }
+        assertWritableConfigPath(item.directory, item.configPath, allClientHomeDirs);
+        staged.push({ ...item, tempPath: "", backupPath: "", createdDir });
+      } catch (error40) {
+        if (createdDir) {
+          try {
+            rmdirSync(item.directory);
+          } catch {
+          }
+        }
+        const detail = error40 instanceof Error ? error40.message : String(error40);
+        throw new Error(`${TARGET_LABELS[item.target]} \u914D\u7F6E\u4FDD\u5B58\u5931\u8D25\uFF1A${detail}`);
+      }
+    }
+    assertDistinctTargetDirs(allResolvedDirs);
+    for (const item of staged) {
+      let tempPath = "";
+      try {
+        assertWritableConfigPath(item.directory, item.configPath, allClientHomeDirs);
+        tempPath = join4(item.directory, `.config.tmp.${process.pid}.${randomUUID()}`);
+        const fd = openSync(tempPath, "wx", 384);
+        try {
+          writeFileSync2(fd, JSON.stringify(item.config, null, 2) + "\n", "utf8");
+        } finally {
+          closeSync(fd);
+        }
+        if (process.platform !== "win32") chmodSync2(tempPath, 384);
+        item.tempPath = tempPath;
+      } catch (error40) {
+        if (tempPath) rmSync2(tempPath, { force: true });
+        const detail = error40 instanceof Error ? error40.message : String(error40);
+        throw new Error(`${TARGET_LABELS[item.target]} \u914D\u7F6E\u4FDD\u5B58\u5931\u8D25\uFF1A${detail}`);
+      }
+    }
+  } catch (error40) {
+    for (const item of staged) {
+      if (item.tempPath) rmSync2(item.tempPath, { force: true });
+      if (item.createdDir) {
+        try {
+          rmdirSync(item.directory);
+        } catch {
+        }
+      }
+    }
+    throw error40;
+  }
+  const committed = [];
+  const rollbackFailures = [];
+  try {
+    for (const item of staged) {
+      try {
+        assertWritableConfigPath(item.directory, item.configPath, allClientHomeDirs);
+        const existingCfg = statIfExists(item.configPath);
+        if (existingCfg?.isFile()) {
+          const backupPath = join4(item.directory, `.config.bak.${process.pid}.${randomUUID()}`);
+          renameSync(item.configPath, backupPath);
+          item.backupPath = backupPath;
+        }
+        renameSync(item.tempPath, item.configPath);
+        item.tempPath = "";
+        committed.push(item);
+      } catch (error40) {
+        if (item.backupPath && !statIfExists(item.configPath)) {
+          try {
+            renameSync(item.backupPath, item.configPath);
+            item.backupPath = "";
+          } catch {
+            rollbackFailures.push(`${TARGET_LABELS[item.target]} \u539F\u914D\u7F6E\u4FDD\u7559\u5728\u5907\u4EFD ${item.backupPath}`);
+          }
+        }
+        const detail = error40 instanceof Error ? error40.message : String(error40);
+        throw new Error(`${TARGET_LABELS[item.target]} \u914D\u7F6E\u4FDD\u5B58\u5931\u8D25\uFF1A${detail}`);
+      }
+    }
+  } catch (error40) {
+    for (let i = committed.length - 1; i >= 0; i--) {
+      const done = committed[i];
+      try {
+        if (done.backupPath) {
+          renameSync(done.backupPath, done.configPath);
+          done.backupPath = "";
+        } else {
+          unlinkSync(done.configPath);
+        }
+      } catch {
+        rollbackFailures.push(
+          done.backupPath ? `${TARGET_LABELS[done.target]} \u539F\u914D\u7F6E\u4FDD\u7559\u5728\u5907\u4EFD ${done.backupPath}` : `${TARGET_LABELS[done.target]} \u56DE\u6EDA\u5220\u9664\u5931\u8D25\uFF08${done.configPath}\uFF09`
+        );
+      }
+    }
+    for (const item of staged) {
+      if (item.tempPath) rmSync2(item.tempPath, { force: true });
+      if (item.createdDir && !item.backupPath) {
+        try {
+          rmdirSync(item.directory);
+        } catch {
+        }
+      }
+    }
+    if (rollbackFailures.length > 0) {
+      const baseMsg = error40 instanceof Error ? error40.message : String(error40);
+      throw new Error(`${baseMsg}\uFF1B\u56DE\u6EDA\u672A\u5B8C\u5168\u6062\u590D\uFF1A${rollbackFailures.join("\uFF1B")}`);
+    }
+    throw error40;
+  }
+  for (const done of committed) {
+    if (done.backupPath) rmSync2(done.backupPath, { force: true });
+  }
+  return getAllConfigPayload(baseDirs, clientHomeDirs);
+}
+function resetAllConfig(baseDirs, clientHomeDirs) {
+  const allClientHomeDirs = MONITOR_TARGETS.map((target) => clientHomeDirs?.[target]);
+  const prepared = MONITOR_TARGETS.map((target) => precheckResetConfig(
+    target,
+    baseDirs?.[target] ?? defaultBaseDir(target),
+    allClientHomeDirs
+  ));
+  assertDistinctTargetDirs(prepared);
+  for (const item of prepared) {
+    if (!item.directoryExists || !item.configExists) continue;
+    try {
+      accessSync(item.directory, constants.W_OK);
+    } catch (error40) {
+      const detail = error40 instanceof Error ? error40.message : String(error40);
+      throw new Error(`${TARGET_LABELS[item.target]} \u914D\u7F6E\u5220\u9664\u5931\u8D25\uFF1A${detail}`);
+    }
+  }
+  const moved = [];
+  const rollbackFailures = [];
+  try {
+    for (const item of prepared) {
+      if (!item.directoryExists || !item.configExists) continue;
+      const backupPath = join4(item.directory, `.config.bak.${process.pid}.${randomUUID()}`);
+      try {
+        renameSync(item.configPath, backupPath);
+        moved.push({ item, backupPath });
+      } catch (error40) {
+        if (error40.code !== "ENOENT") {
+          const detail = error40 instanceof Error ? error40.message : String(error40);
+          throw new Error(`${TARGET_LABELS[item.target]} \u914D\u7F6E\u5220\u9664\u5931\u8D25\uFF1A${detail}`);
+        }
+      }
+    }
+  } catch (error40) {
+    for (let i = moved.length - 1; i >= 0; i--) {
+      const { item, backupPath } = moved[i];
+      try {
+        renameSync(backupPath, item.configPath);
+      } catch {
+        rollbackFailures.push(`${TARGET_LABELS[item.target]} \u539F\u914D\u7F6E\u4FDD\u7559\u5728\u5907\u4EFD ${backupPath}`);
+      }
+    }
+    if (rollbackFailures.length > 0) {
+      const baseMsg = error40 instanceof Error ? error40.message : String(error40);
+      throw new Error(`${baseMsg}\uFF1B\u56DE\u6EDA\u672A\u5B8C\u5168\u6062\u590D\uFF1A${rollbackFailures.join("\uFF1B")}`);
+    }
+    throw error40;
+  }
+  for (const { backupPath } of moved) {
+    rmSync2(backupPath, { force: true });
+  }
+  return getAllConfigPayload(baseDirs, clientHomeDirs);
 }
 function addSuggestion(values, value) {
   if (isSafeName(value)) values.add(value);
@@ -30805,13 +31412,82 @@ function yamlBody(lines, key, indent) {
   const field = yamlField(lines, key, indent);
   return field?.value === "" ? field.body : [];
 }
+function parseModelReasoning(body, fieldIndent) {
+  const result = {};
+  const reasoningBody = yamlBody(body, "reasoning", fieldIndent);
+  if (reasoningBody.length > 0) {
+    const supportedField = yamlField(reasoningBody, "supportedEfforts");
+    const supportedBody = supportedField?.value === "" ? supportedField.body : [];
+    const efforts = [];
+    const inlineArrayMatch = supportedField ? /^\[(.*)\]$/.exec(supportedField.value) : null;
+    if (inlineArrayMatch) {
+      const inner = inlineArrayMatch[1].trim();
+      if (inner) {
+        for (const part of inner.split(",")) {
+          const val = yamlScalar(part).toLowerCase();
+          if (isDshEffort(val) && !efforts.includes(val)) efforts.push(val);
+        }
+      }
+    } else {
+      for (const item of yamlItems(supportedBody)) {
+        const val = yamlScalar(item.head).toLowerCase();
+        if (isDshEffort(val) && !efforts.includes(val)) efforts.push(val);
+      }
+    }
+    const defaultRaw = yamlField(reasoningBody, "defaultEffort")?.value?.toLowerCase();
+    if (isDshEffort(defaultRaw)) result.defaultEffort = defaultRaw;
+    const canDisableRaw = yamlField(reasoningBody, "canDisableThinking")?.value;
+    const offRefused = yamlField(reasoningBody, "offRefused")?.value === "true";
+    if (canDisableRaw === "true") result.canDisableThinking = true;
+    else if (canDisableRaw === "false") result.canDisableThinking = false;
+    if (inlineArrayMatch && inlineArrayMatch[1].trim() === "") {
+      result.supportedEfforts = [];
+    } else if (efforts.length > 0) {
+      if (result.canDisableThinking === true && !offRefused && !efforts.includes("off")) {
+        efforts.unshift("off");
+      }
+      result.supportedEfforts = efforts;
+    }
+    return result;
+  }
+  const reField = yamlField(body, "reasoningEfforts", fieldIndent);
+  if (reField) {
+    if (reField.value === "false") {
+      result.supportedEfforts = [];
+      return result;
+    }
+    if (reField.value === "" && reField.body.length > 0) {
+      const found = /* @__PURE__ */ new Set();
+      for (const entry of yamlEntries(reField.body)) {
+        const keyMatch = /^([^:#]+):/.exec(entry.head);
+        const key = keyMatch && yamlScalar(keyMatch[1]).toLowerCase();
+        if (isDshEffort(key)) found.add(key);
+      }
+      if (found.size > 0) {
+        result.supportedEfforts = DSH_EFFORT_ORDER.filter((level) => found.has(level));
+        return result;
+      }
+    }
+  }
+  if (yamlField(body, "supportsReasoningEffort", fieldIndent)?.value === "false") {
+    result.supportedEfforts = [];
+  }
+  return result;
+}
 function yamlModels(lines) {
   const models = [];
   for (const { head, body, fieldIndent } of yamlItems(lines)) {
     const id = yamlValue(head, "id") ?? yamlField(body, "id", fieldIndent)?.value;
     if (!isSafeName(id)) continue;
     const name = yamlValue(head, "name") ?? yamlField(body, "name", fieldIndent)?.value;
-    models.push({ id, name: name?.slice(0, 120) || id });
+    const reasoning = parseModelReasoning(body, fieldIndent);
+    models.push({
+      id,
+      name: name?.slice(0, 120) || id,
+      ...reasoning.supportedEfforts !== void 0 ? { supportedEfforts: reasoning.supportedEfforts } : {},
+      ...reasoning.defaultEffort !== void 0 ? { defaultEffort: reasoning.defaultEffort } : {},
+      ...reasoning.canDisableThinking !== void 0 ? { canDisableThinking: reasoning.canDisableThinking } : {}
+    });
   }
   return models;
 }
@@ -30821,10 +31497,22 @@ function mergeProvider(catalog, id, displayName, models) {
     provider = { id, displayName: displayName.slice(0, 120) || id, models: [] };
     catalog.set(id, provider);
   }
-  const modelIds = new Set(provider.models.map((model) => model.id));
+  const byId = new Map(provider.models.map((model) => [model.id, model]));
   for (const model of models) {
-    if (modelIds.has(model.id)) continue;
-    modelIds.add(model.id);
+    const existing = byId.get(model.id);
+    if (existing) {
+      if (existing.supportedEfforts === void 0 && model.supportedEfforts !== void 0) {
+        existing.supportedEfforts = model.supportedEfforts;
+      }
+      if (existing.defaultEffort === void 0 && model.defaultEffort !== void 0) {
+        existing.defaultEffort = model.defaultEffort;
+      }
+      if (existing.canDisableThinking === void 0 && model.canDisableThinking !== void 0) {
+        existing.canDisableThinking = model.canDisableThinking;
+      }
+      continue;
+    }
+    byId.set(model.id, model);
     provider.models.push(model);
   }
 }
@@ -30838,7 +31526,14 @@ function readDshDesktopCatalog(patch, catalog, disabledProviders) {
         const config2 = yamlBody(body, "config", fieldIndent);
         const provider = yamlField(config2, "provider")?.value;
         const model = yamlField(config2, "model")?.value;
-        if (!desktopDefault && isSafeName(provider) && isSafeName(model)) desktopDefault = { provider, model };
+        const effortRaw = yamlField(config2, "reasoningEffort")?.value?.toLowerCase();
+        if (!desktopDefault && isSafeName(provider) && isSafeName(model)) {
+          desktopDefault = {
+            provider,
+            model,
+            ...isDshEffort(effortRaw) ? { effort: effortRaw } : {}
+          };
+        }
         break;
       }
       case "dsh-connect-workbuddy": {
@@ -31021,11 +31716,14 @@ function fitPayloadUnderLimit(payload, maxBytes = MAX_RESULT_BYTES) {
   next.windows = next.windows.filter((window2, i) => i < 15 || window2.conversationId === next.activeWindowId);
   if (fits()) return next;
   next.windows = next.windows.map((window2) => ({ ...window2, title: clipStr(window2.title, 60) }));
-  const activeDetailId = next.detail?.summary.runId;
+  const activeDetail = next.detail?.summary;
+  const isActiveDetail = (run) => Boolean(
+    activeDetail && run && run.runId === activeDetail.runId && run.target === activeDetail.target
+  );
   const trimRunsTo = (minCount) => {
     while (!fits() && next.runs.length > minCount) {
       const last = next.runs[next.runs.length - 1];
-      if (activeDetailId && last?.runId === activeDetailId && next.runs.length > 1) {
+      if (isActiveDetail(last) && next.runs.length > 1) {
         next.runs.splice(next.runs.length - 2, 1);
       } else {
         next.runs.pop();
@@ -31069,7 +31767,7 @@ function fitPayloadUnderLimit(payload, maxBytes = MAX_RESULT_BYTES) {
     if (!fits()) detail.finalText = "";
     if (!fits()) delete detail.diff.error;
   }
-  trimRunsTo(activeDetailId ? 1 : 0);
+  trimRunsTo(activeDetail ? 1 : 0);
   if (fits()) return next;
   next.windows = next.windows.map((window2) => ({ ...window2, title: clipStr(window2.title, 20) }));
   if (fits()) return next;
@@ -31089,6 +31787,7 @@ function fitPayloadUnderLimit(payload, maxBytes = MAX_RESULT_BYTES) {
     if (!detail.prompt) delete detail.promptSource;
   }
   trimRunsTo(0);
+  if (!fits()) delete next.otherRunningRun;
   if (!fits() && next.detail) next.detail = null;
   if (!fits()) next.windows = next.windows.map((window2) => ({ ...window2, title: "" }));
   if (!fits()) throw new RangeError("Payload byte limit is smaller than the required window metadata");
@@ -31097,6 +31796,21 @@ function fitPayloadUnderLimit(payload, maxBytes = MAX_RESULT_BYTES) {
 
 // src/mcp-server-target.ts
 function getTargetConfig(target) {
+  if (target === "all") {
+    return {
+      target: "all",
+      title: "Ask \u76D1\u63A7",
+      serverName: "ask-suite-monitor",
+      resourceUri: "ui://ask-suite/monitor.html",
+      openToolName: "open_ask_monitor",
+      listToolName: "ask_list_runs",
+      detailToolName: "ask_get_run_detail",
+      abortToolName: "ask_abort_run",
+      getConfigToolName: "ask_get_config",
+      saveConfigToolName: "ask_save_config",
+      resetConfigToolName: "ask_reset_config"
+    };
+  }
   if (target === "dsh") {
     return {
       target: "dsh",
@@ -31143,9 +31857,57 @@ function getTargetConfig(target) {
 }
 
 // src/mcp-server.ts
-function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target), antigravityDir = defaultAntigravityDir(), clientHomeDir) {
+function singleBaseDirFor(target, baseDir) {
+  if (typeof baseDir === "string") return baseDir;
+  return baseDir?.[target] ?? defaultBaseDir(target);
+}
+function singleClientHomeDirFor(target, clientHomeDir) {
+  return typeof clientHomeDir === "string" ? clientHomeDir : clientHomeDir?.[target];
+}
+var codexConfigSchema = external_exports.object({
+  workModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5DE5\u4F5C\u6A21\u578B\u3002", invalid_type_error: "\u5DE5\u4F5C\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
+  reviewModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5BA1\u67E5\u6A21\u578B\u3002", invalid_type_error: "\u5BA1\u67E5\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
+  effort: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u63A8\u7406\u5F3A\u5EA6\u3002", invalid_type_error: "\u63A8\u7406\u5F3A\u5EA6\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" })
+});
+var dshConfigSchema = external_exports.object({
+  workModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5DE5\u4F5C\u6A21\u578B\u3002", invalid_type_error: "\u5DE5\u4F5C\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
+  reviewModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5BA1\u67E5\u6A21\u578B\u3002", invalid_type_error: "\u5BA1\u67E5\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
+  provider: external_exports.string({ invalid_type_error: "\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+  workProvider: external_exports.string({ invalid_type_error: "\u5DE5\u4F5C\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+  reviewProvider: external_exports.string({ invalid_type_error: "\u5BA1\u67E5\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+  effort: external_exports.string({ invalid_type_error: "\u63A8\u7406\u5F3A\u5EA6\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+  workEffort: external_exports.string({ invalid_type_error: "\u5DE5\u4F5C\u601D\u8003\u5F3A\u5EA6\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+  reviewEffort: external_exports.string({ invalid_type_error: "\u5BA1\u67E5\u601D\u8003\u5F3A\u5EA6\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional()
+});
+var workbuddyConfigSchema = external_exports.object({
+  workModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5DE5\u4F5C\u6A21\u578B\u3002", invalid_type_error: "\u5DE5\u4F5C\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
+  reviewModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5BA1\u67E5\u6A21\u578B\u3002", invalid_type_error: "\u5BA1\u67E5\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
+  effort: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u63A8\u7406\u5F3A\u5EA6\u3002", invalid_type_error: "\u63A8\u7406\u5F3A\u5EA6\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" })
+});
+function injectRuntimeTarget(html, target, title) {
+  const payload = JSON.stringify({ target, title }).replace(/</g, "\\u003c");
+  const scriptTag = `<script>window.__ASK_MONITOR_RUNTIME__=${payload};</script>`;
+  if (html.includes("</head>")) {
+    return html.replace("</head>", () => `${scriptTag}</head>`);
+  }
+  const scriptIdx = html.indexOf("<script");
+  if (scriptIdx !== -1) {
+    return `${html.slice(0, scriptIdx)}${scriptTag}${html.slice(scriptIdx)}`;
+  }
+  return `${scriptTag}${html}`;
+}
+function createMonitorServer(target, loadHtml, baseDir, antigravityDir = defaultAntigravityDir(), clientHomeDir) {
   const cfg = getTargetConfig(target);
-  const directories = { baseDir, antigravityDir };
+  const isAll = target === "all";
+  const allBaseDirs = {
+    codex: singleBaseDirFor("codex", baseDir),
+    dsh: singleBaseDirFor("dsh", baseDir),
+    workbuddy: singleBaseDirFor("workbuddy", baseDir)
+  };
+  const allClientHomeDirs = typeof clientHomeDir === "string" ? { codex: clientHomeDir, dsh: clientHomeDir, workbuddy: clientHomeDir } : clientHomeDir;
+  const protectedClientHomes = allClientHomeDirs ? MONITOR_TARGETS.map((entry) => allClientHomeDirs[entry]) : void 0;
+  const singleBaseDir = target === "all" ? allBaseDirs.codex : singleBaseDirFor(target, baseDir);
+  const singleClientHomeDir = target === "all" ? void 0 : singleClientHomeDirFor(target, clientHomeDir);
   const server = new McpServer({
     name: cfg.serverName,
     version: "1.0.0"
@@ -31164,7 +31926,7 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
         {
           uri: cfg.resourceUri,
           mimeType: p,
-          text: loadHtml(),
+          text: injectRuntimeTarget(loadHtml(), cfg.target, cfg.title),
           _meta: { ui: { prefersBorder: false } }
         }
       ]
@@ -31178,6 +31940,9 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
       description: `\u5728\u53F3\u4FA7\u680F\u6216\u5168\u5C4F\u9875\u9762\u6253\u5F00 ${cfg.title} \u5B9E\u65F6\u8FDB\u5EA6\u770B\u677F\uFF08\u4EC5\u5F53\u7528\u6237\u660E\u786E\u8981\u6C42\u6253\u5F00\u770B\u677F\u65F6\u8C03\u7528\uFF09\u3002`,
       inputSchema: {
         runId: external_exports.string().optional().describe("\u53EF\u9009\uFF0C\u6307\u5B9A\u8981\u5C55\u793A\u7684\u4EFB\u52A1 runId\uFF1B\u7559\u7A7A\u9ED8\u8BA4\u5C55\u793A\u6700\u65B0\u4EFB\u52A1"),
+        ...isAll ? {
+          target: external_exports.enum(["codex", "dsh", "workbuddy"]).optional().describe("\u53EF\u9009\uFF0C\u6307\u5B9A\u4EFB\u52A1\u6240\u5C5E\u5F15\u64CE\uFF1B\u540C\u540D runId \u65F6\u7528\u4E8E\u7CBE\u786E\u5B9A\u4F4D")
+        } : {},
         conversationId: external_exports.string().optional().describe("\u53EF\u9009\uFF0C\u6307\u5B9A\u8981\u7ED1\u5B9A\u7684\u53CD\u91CD\u529B\u4E3B\u7A97\u53E3\u5BF9\u8BDD ID\uFF1B\u7559\u7A7A\u65F6\u81EA\u52A8\u8BC6\u522B\u5F53\u524D\u6D3B\u8DC3\u4E3B\u7A97\u53E3")
       },
       _meta: {
@@ -31193,10 +31958,13 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
       }
     },
     async (args) => {
+      const runTarget = isAll ? args?.target : void 0;
       const payload = fitPayloadUnderLimit(await getMonitorSnapshot(target, {
-        ...directories,
+        antigravityDir,
+        ...isAll ? { baseDirs: allBaseDirs } : { baseDir: singleBaseDir },
         windowId: args?.conversationId,
         runId: args?.runId,
+        ...isAll ? { runTarget } : {},
         limit: 20,
         preferRunWindow: true
       }));
@@ -31224,7 +31992,8 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
     },
     async (args) => {
       const payload = fitPayloadUnderLimit(await getMonitorSnapshot(target, {
-        ...directories,
+        antigravityDir,
+        ...isAll ? { baseDirs: allBaseDirs } : { baseDir: singleBaseDir },
         windowId: args?.windowId,
         limit: args?.limit ?? 25,
         includeDetail: false
@@ -31243,6 +32012,9 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
       description: "\u8BFB\u53D6\u5355\u4E2A\u4EFB\u52A1\u7684\u5B9E\u65F6\u65F6\u95F4\u7EBF\u3001\u6539\u52A8\u5BF9\u6BD4\u548C\u989D\u5EA6\u7EDF\u8BA1\uFF08\u4EC5\u754C\u9762\u8F6E\u8BE2\u7528\uFF09",
       inputSchema: {
         runId: external_exports.string().optional(),
+        ...isAll ? {
+          target: external_exports.enum(["codex", "dsh", "workbuddy"]).optional().describe("\u53EF\u9009\uFF0C\u6307\u5B9A\u4EFB\u52A1\u6240\u5C5E\u5F15\u64CE\uFF1B\u540C\u540D runId \u65F6\u7528\u4E8E\u7CBE\u786E\u5B9A\u4F4D")
+        } : {},
         windowId: external_exports.string().optional()
       },
       _meta: {
@@ -31250,9 +32022,12 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
       }
     },
     async (args) => {
+      const runTarget = isAll ? args?.target : void 0;
       const payload = fitPayloadUnderLimit(await getMonitorSnapshot(target, {
-        ...directories,
+        antigravityDir,
+        ...isAll ? { baseDirs: allBaseDirs } : { baseDir: singleBaseDir },
         runId: args?.runId,
+        ...isAll ? { runTarget } : {},
         windowId: args?.windowId,
         limit: 25
       }));
@@ -31268,7 +32043,10 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
     {
       title: `\u4E2D\u6B62 ${cfg.title}\u4EFB\u52A1`,
       description: "\u5411\u6B63\u5728\u8FD0\u884C\u7684\u4EFB\u52A1\u53D1\u9001\u4E2D\u6B62\u4FE1\u53F7\uFF08\u4EC5\u754C\u9762\u6309\u94AE\u8C03\u7528\uFF09",
-      inputSchema: {
+      inputSchema: isAll ? {
+        runId: external_exports.string(),
+        target: external_exports.enum(["codex", "dsh", "workbuddy"])
+      } : {
         runId: external_exports.string()
       },
       _meta: {
@@ -31276,7 +32054,9 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
       }
     },
     async (args) => {
-      const res = await abortRun(target, args.runId, baseDir);
+      const abortTarget = isAll ? args.target : target;
+      const abortBaseDir = isAll ? allBaseDirs[abortTarget] : singleBaseDir;
+      const res = await abortRun(abortTarget, args.runId, abortBaseDir);
       return {
         isError: !res.ok,
         content: [{ type: "text", text: res.message }],
@@ -31293,9 +32073,10 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
     },
     async () => {
       try {
+        const payload = isAll ? getAllConfigPayload(allBaseDirs, allClientHomeDirs) : getConfigPayload(target, singleBaseDir, singleClientHomeDir);
         return {
           content: [{ type: "text", text: "\u5DF2\u8BFB\u53D6\u6A21\u578B\u914D\u7F6E\u3002" }],
-          structuredContent: { ...getConfigPayload(target, baseDir, clientHomeDir) }
+          structuredContent: { ...payload }
         };
       } catch (error40) {
         const detail = error40 instanceof Error ? error40.message : String(error40);
@@ -31311,21 +32092,31 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
     cfg.saveConfigToolName,
     {
       title: `\u4FDD\u5B58 ${cfg.title}\u914D\u7F6E`,
-      inputSchema: {
+      inputSchema: isAll ? {
+        codex: codexConfigSchema.optional(),
+        dsh: dshConfigSchema.optional(),
+        workbuddy: workbuddyConfigSchema.optional()
+      } : {
         workModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5DE5\u4F5C\u6A21\u578B\u3002", invalid_type_error: "\u5DE5\u4F5C\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
         reviewModel: external_exports.string({ required_error: "\u8BF7\u586B\u5199\u5BA1\u67E5\u6A21\u578B\u3002", invalid_type_error: "\u5BA1\u67E5\u6A21\u578B\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }),
         effort: external_exports.string({ invalid_type_error: "\u63A8\u7406\u5F3A\u5EA6\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
         provider: external_exports.string({ invalid_type_error: "\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
         ...target === "dsh" ? {
           workProvider: external_exports.string({ invalid_type_error: "\u5DE5\u4F5C\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
-          reviewProvider: external_exports.string({ invalid_type_error: "\u5BA1\u67E5\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional()
+          reviewProvider: external_exports.string({ invalid_type_error: "\u5BA1\u67E5\u670D\u52A1\u5546\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+          workEffort: external_exports.string({ invalid_type_error: "\u5DE5\u4F5C\u601D\u8003\u5F3A\u5EA6\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional(),
+          reviewEffort: external_exports.string({ invalid_type_error: "\u5BA1\u67E5\u601D\u8003\u5F3A\u5EA6\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002" }).optional()
         } : {}
       },
       _meta: { ui: { visibility: ["app"] } }
     },
     async (args) => {
       try {
-        const payload = saveConfig(target, args, baseDir, clientHomeDir);
+        const payload = isAll ? saveAllConfig(
+          args,
+          allBaseDirs,
+          allClientHomeDirs
+        ) : saveConfig(target, args, singleBaseDir, singleClientHomeDir, protectedClientHomes);
         return {
           content: [{ type: "text", text: "\u5DF2\u4FDD\u5B58\u6A21\u578B\u914D\u7F6E\u3002" }],
           structuredContent: { ok: true, ...payload }
@@ -31348,9 +32139,10 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
     },
     async () => {
       try {
+        const payload = isAll ? resetAllConfig(allBaseDirs, allClientHomeDirs) : resetConfig(target, singleBaseDir, singleClientHomeDir, protectedClientHomes);
         return {
           content: [{ type: "text", text: "\u5DF2\u6062\u590D\u9ED8\u8BA4\u6A21\u578B\u914D\u7F6E\u3002" }],
-          structuredContent: { ok: true, ...resetConfig(target, baseDir, clientHomeDir) }
+          structuredContent: { ok: true, ...payload }
         };
       } catch (error40) {
         const detail = error40 instanceof Error ? error40.message : String(error40);
@@ -31366,8 +32158,8 @@ function createMonitorServer(target, loadHtml, baseDir = defaultBaseDir(target),
 function parseCliTarget(argv) {
   const idx = argv.indexOf("--target");
   const val = idx !== -1 ? argv[idx + 1] : process.env.ASK_MONITOR_TARGET;
-  if (val === "dsh" || val === "codex" || val === "workbuddy") return val;
-  throw new Error('Missing or invalid --target (expected "dsh", "codex" or "workbuddy")');
+  if (val === "all" || val === "dsh" || val === "codex" || val === "workbuddy") return val;
+  throw new Error('Missing or invalid --target (expected "all", "dsh", "codex" or "workbuddy")');
 }
 var isMain = Boolean(
   process.argv[1] && realpathSync5(process.argv[1]) === realpathSync5(fileURLToPath(import.meta.url))

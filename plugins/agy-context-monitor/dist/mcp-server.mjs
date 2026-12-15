@@ -38176,6 +38176,7 @@ async function fetchMyArtHubCodexPricing(fetchImpl = fetch) {
 var DAY_MS = 864e5;
 var MISSING_TIME = Number.NEGATIVE_INFINITY;
 var UNKNOWN_MODEL = "unknown";
+var RECENT_VIEW_TIE_MS = 5e3;
 function asString(value) {
   return typeof value === "string" ? value : "";
 }
@@ -38368,17 +38369,23 @@ function readMetadata(antigravityDir) {
       const snapshotPath = join3(tempDir, basename(dbPath));
       const db = new DatabaseSync(snapshotPath, { readOnly: true });
       try {
+        const cols = new Set(
+          db.prepare("PRAGMA table_info(conversation_summaries)").all().map((r2) => asString(r2.name).trim())
+        );
+        const selectInputTime = cols.has("last_user_input_time") ? ", last_user_input_time" : "";
         const rows = db.prepare(
-          "SELECT conversation_id, title, last_modified_time, workspace_uris, parent_conversation_id, nesting_depth, not_fully_idle FROM conversation_summaries"
+          `SELECT conversation_id, title, last_modified_time, workspace_uris, parent_conversation_id, nesting_depth, not_fully_idle${selectInputTime} FROM conversation_summaries`
         ).all();
         const metadata = /* @__PURE__ */ new Map();
         for (const row of rows) {
           const id = asString(row.conversation_id);
           if (!id) continue;
+          const rawInput = cols.has("last_user_input_time") ? asString(row.last_user_input_time).trim().replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T") : "";
           metadata.set(id, {
             title: asString(row.title).trim(),
             workspace: firstWorkspace(row.workspace_uris),
             lastModifiedMs: parseTime(row.last_modified_time),
+            lastUserInputMs: rawInput ? parseTime(rawInput) : MISSING_TIME,
             parentConversationId: asString(row.parent_conversation_id).trim() || null,
             nestingDepth: toNonNegInt(row.nesting_depth),
             isActive: row.not_fully_idle === 1 || row.not_fully_idle === "1"
@@ -38477,6 +38484,46 @@ function resolveRoot(conversationId, metadata) {
     member = metadata.get(member)?.parentConversationId;
   }
   return root;
+}
+var annotationViewCache = /* @__PURE__ */ new Map();
+function readUserViewTimes(antigravityDir) {
+  const result = /* @__PURE__ */ new Map();
+  const dir = join3(antigravityDir, "annotations");
+  let files;
+  try {
+    files = readdirSync2(dir).filter((f2) => f2.endsWith(".pbtxt"));
+  } catch {
+    return result;
+  }
+  const present = /* @__PURE__ */ new Set();
+  for (const file2 of files) {
+    const id = file2.slice(0, -".pbtxt".length);
+    if (!id) continue;
+    const full = join3(dir, file2);
+    present.add(full);
+    try {
+      const st = statSync(full);
+      if (!st.isFile() || st.size > 65536) continue;
+      const key = `${st.mtimeMs}:${st.size}:${st.ino}`;
+      const cached2 = annotationViewCache.get(full);
+      if (cached2?.key === key) {
+        if (cached2.viewMs > 0) result.set(id, cached2.viewMs);
+        continue;
+      }
+      const text = readFileSync3(full, "utf8");
+      const m2 = /last_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)(?:\s+nanos\s*:\s*(\d+))?/.exec(text);
+      const viewMs = m2 ? Number(m2[1]) * 1e3 + Math.floor((Number(m2[2] || 0) || 0) / 1e6) : 0;
+      annotationViewCache.set(full, { key, viewMs: Number.isFinite(viewMs) ? viewMs : 0 });
+      if (viewMs > 0 && Number.isFinite(viewMs)) result.set(id, viewMs);
+    } catch {
+      annotationViewCache.delete(full);
+    }
+  }
+  const prefix = dir + "/";
+  for (const key of annotationViewCache.keys()) {
+    if (key.startsWith(prefix) && !present.has(key)) annotationViewCache.delete(key);
+  }
+  return result;
 }
 function byRecent(a, b) {
   return b.modifiedMs - a.modifiedMs || a.summary.conversationId.localeCompare(b.summary.conversationId);
@@ -38764,6 +38811,7 @@ function createDataEngine({ antigravityDir, dataDir, codexDir, dshDir, workbuddy
     const childrenByParent = /* @__PURE__ */ new Map();
     const conversationsByLogPath = /* @__PURE__ */ new Map();
     const ids = /* @__PURE__ */ new Set([...files.keys(), ...metadata.keys()]);
+    const userViewTimes = readUserViewTimes(antigravityDir);
     const emptyTranscript = parseTranscript("");
     for (const id of ids) {
       const meta3 = metadata.get(id);
@@ -38801,7 +38849,16 @@ function createDataEngine({ antigravityDir, dataDir, codexDir, dshDir, workbuddy
         totals,
         treeTotals: totals
       };
-      const session = { summary, modifiedMs, aggregate, turns, compactions, errors };
+      const session = {
+        summary,
+        modifiedMs,
+        lastUserViewMs: userViewTimes.get(id) ?? 0,
+        lastUserInputMs: meta3 && Number.isFinite(meta3.lastUserInputMs) ? meta3.lastUserInputMs : 0,
+        aggregate,
+        turns,
+        compactions,
+        errors
+      };
       records.set(id, session);
       for (const logPath of externalLogPaths) {
         const candidates = conversationsByLogPath.get(logPath) ?? [];
@@ -38814,7 +38871,26 @@ function createDataEngine({ antigravityDir, dataDir, codexDir, dshDir, workbuddy
         childrenByParent.set(summary.parentConversationId, siblings);
       }
     }
-    const sessions = [...records.values()].sort(byRecent);
+    const allSessions = [...records.values()];
+    let maxUserViewMs = 0;
+    let hasUserSignals = false;
+    for (const s of allSessions) {
+      if (!s.summary.parentConversationId && s.lastUserViewMs > maxUserViewMs) {
+        maxUserViewMs = s.lastUserViewMs;
+      }
+      if (s.lastUserViewMs > 0 || s.lastUserInputMs > 0) hasUserSignals = true;
+    }
+    const isRecentlyViewed = (s) => maxUserViewMs > 0 && s.lastUserViewMs > 0 && maxUserViewMs - s.lastUserViewMs <= RECENT_VIEW_TIE_MS;
+    const byUserPriority = (a, b) => {
+      const rv = Number(isRecentlyViewed(b)) - Number(isRecentlyViewed(a));
+      if (rv) return rv;
+      const inp = b.lastUserInputMs - a.lastUserInputMs;
+      if (inp) return inp;
+      const vw = b.lastUserViewMs - a.lastUserViewMs;
+      if (vw) return vw;
+      return byRecent(a, b);
+    };
+    const sessions = allSessions.sort(hasUserSignals ? byUserPriority : byRecent);
     for (const session of sessions) {
       const children = descendants(session.summary.conversationId, childrenByParent);
       if (!children.length) continue;
@@ -38889,11 +38965,14 @@ function createDataEngine({ antigravityDir, dataDir, codexDir, dshDir, workbuddy
       const now = options.now ?? /* @__PURE__ */ new Date();
       const range = options.range ?? "7d";
       const { sessions, records, childrenByParent, settings, detail, summarizeExternal, totalTranscriptFiles, dbAvailable } = collect();
+      const rootCandidates = sessions.filter(({ summary }) => !summary.parentConversationId);
+      const hasUserFocusSignals = rootCandidates.some((s) => s.lastUserViewMs > 0 || s.lastUserInputMs > 0);
       const activeWithTurns = sessions.filter(({ summary, turns }) => summary.isActive && turns.length > 0);
       const bestActive = activeWithTurns.sort(
         (a, b) => Math.max(b.modifiedMs, b.aggregate.latestTurnAt) - Math.max(a.modifiedMs, a.aggregate.latestTurnAt) || byRecent(a, b)
       )[0];
-      const selected = options.conversationId !== void 0 ? records.get(options.conversationId) : bestActive ?? sessions.find(({ summary, turns }) => !summary.parentConversationId && turns.length > 0) ?? sessions[0];
+      const bestUserFocused = hasUserFocusSignals ? rootCandidates.find(({ turns }) => turns.length > 0) ?? rootCandidates[0] : void 0;
+      const selected = options.conversationId !== void 0 ? records.get(options.conversationId) : bestUserFocused ?? bestActive ?? sessions.find(({ summary, turns }) => !summary.parentConversationId && turns.length > 0) ?? sessions[0];
       const globalOverview = buildOverview(sessions, childrenByParent, range, now, settings, summarizeExternal);
       return {
         initialView: options.view ?? "session",

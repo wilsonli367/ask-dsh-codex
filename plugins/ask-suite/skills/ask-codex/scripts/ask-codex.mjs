@@ -17,6 +17,7 @@ import {
   openSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -330,8 +331,17 @@ function writeRunMeta(metaPath, fields) {
     agyRootConversationId,
     agyStepIndex,
   };
-  writeFileSync(metaPath, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  safeChmod(metaPath, 0o600);
+  const tmpPath = `${metaPath}.tmp.${process.pid}.${Date.now()}`;
+  const body = JSON.stringify(data, null, 2) + '\n';
+  try {
+    writeFileSync(tmpPath, body, { encoding: 'utf8', mode: 0o600 });
+    safeChmod(tmpPath, 0o600);
+    renameSync(tmpPath, metaPath);
+  } catch {
+    try { rmSync(tmpPath, { force: true }); } catch {}
+    writeFileSync(metaPath, body, { encoding: 'utf8', mode: 0o600 });
+    safeChmod(metaPath, 0o600);
+  }
 }
 
 function killProcessTree(pid) {

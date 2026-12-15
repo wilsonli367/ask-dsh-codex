@@ -74,6 +74,20 @@
       background: var(--info-bg);
       color: var(--info);
       letter-spacing: 0.2px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .brand.brand-codex {
+      background: var(--info-bg);
+      color: var(--info);
+    }
+    .brand.brand-dsh {
+      background: rgba(168, 85, 247, 0.14);
+      color: #c084fc;
+    }
+    .brand.brand-workbuddy {
+      background: var(--ok-bg);
+      color: var(--ok);
     }
 
     .run-select,
@@ -100,23 +114,7 @@
       border-color: var(--bdr-1);
       font-weight: 500;
     }
-    .win-pill {
-      flex: 1;
-      min-width: 100px;
-      background: var(--bg-3);
-      color: var(--txt-2);
-      border: 1px solid var(--bdr-2);
-      border-radius: 6px;
-      padding: 3px 8px;
-      font-size: 12px;
-      font-weight: 500;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      user-select: none;
-    }
-    .win-select.hidden,
-    .win-pill.hidden {
+    .win-select.hidden {
       display: none;
     }
     .run-select:disabled {
@@ -248,25 +246,6 @@
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn.danger { background: var(--err-bg); color: var(--err); border-color: var(--err); }
     .btn.primary { background: var(--info-bg); color: var(--info); border-color: var(--info); }
-
-    .followup-bar {
-      display: none;
-      gap: 6px;
-      padding: 8px 12px;
-      background: var(--bg-2);
-      border-bottom: 1px solid var(--bdr-1);
-    }
-    .followup-bar.open { display: flex; }
-    .followup-input {
-      flex: 1;
-      background: var(--bg-1);
-      color: var(--txt-1);
-      border: 1px solid var(--bdr-1);
-      border-radius: 6px;
-      padding: 5px 8px;
-      font-size: 12px;
-      font-family: var(--font);
-    }
 
     .body {
       flex: 1;
@@ -468,8 +447,8 @@
     }
     .modal-backdrop.open { display: flex; }
     .modal {
-      width: min(420px, 100%);
-      max-height: calc(100vh - 20px);
+      width: min(460px, 100%);
+      max-height: calc(100vh - 16px);
       background: var(--bg-2);
       border: 1px solid var(--bdr-1);
       border-radius: 10px;
@@ -561,6 +540,23 @@
       grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 5px;
     }
+    .seg-group-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .seg-group-wrap .seg-opt {
+      flex: 1 1 56px;
+      min-width: 48px;
+      padding: 4px 6px;
+    }
+    .dsh-effort-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-top: 4px;
+      border-top: 1px dashed var(--bdr-2);
+    }
     .seg-opt {
       background: var(--bg-1);
       color: var(--txt-2);
@@ -623,6 +619,47 @@
       display: flex;
       flex-direction: column;
       gap: 6px;
+    }
+    .engine-group {
+      border: 1px solid var(--bdr-1);
+      border-radius: 9px;
+      background: var(--bg-2);
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .engine-group-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 5px;
+      border-bottom: 1px solid var(--bdr-2);
+    }
+    .engine-group-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--txt-1);
+    }
+    .engine-pill {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--info-bg);
+      color: var(--info);
+    }
+    .engine-pill.dsh {
+      background: rgba(168, 85, 247, 0.14);
+      color: #c084fc;
+    }
+    .engine-pill.workbuddy {
+      background: var(--ok-bg);
+      color: var(--ok);
     }
     .cfg-select {
       width: 100%;
@@ -723,8 +760,7 @@
     <div class="topbar">
       <div class="row">
         <span class="brand" id="brandBadge">__MONITOR_TITLE__</span>
-        <span class="win-pill" id="windowLabel" title="已锁定当前会话">当前会话</span>
-        <select class="win-select hidden" id="windowSelect" aria-label="选择主窗口"></select>
+        <select class="win-select" id="windowSelect" aria-label="选择会话窗口"></select>
         <span class="badge" id="statusBadge"><span class="dot"></span><span id="statusText">加载中</span></span>
       </div>
       <div class="row-sub">
@@ -757,14 +793,7 @@
         <button class="btn" id="btnRefresh" type="button">刷新</button>
         <button class="btn" id="btnSettings" type="button">⚙ 设置</button>
         <button class="btn danger" id="btnAbort" type="button" disabled>中止任务</button>
-        <button class="btn primary" id="btnFollowup" type="button" style="display:none">发回对话续改</button>
       </div>
-    </div>
-
-    <div class="followup-bar" id="followupBar">
-      <input class="followup-input" id="followupInput" type="text" placeholder="输入追加指令，发送回当前对话继续执行..." />
-      <button class="btn primary" id="btnSendFollowup" type="button">发送</button>
-      <button class="btn" id="btnCancelFollowup" type="button">取消</button>
     </div>
 
     <div class="running-banner" id="runningBanner">

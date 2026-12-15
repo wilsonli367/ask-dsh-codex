@@ -33,11 +33,13 @@ const SNAPSHOT_PREFIX = 'ask-monitor-agy-';
 const MAX_WINDOWS = 40;
 const LOG_TIME_MARGIN_MS = 300_000;
 const PROMPT_TIME_MARGIN_MS = 180_000;
+const RECENT_VIEW_TIE_MS = 5_000;
 
 interface CommandCall {
   target: MonitorTarget;
   timestamp: number;
   args: string[];
+  redirected?: boolean;
 }
 
 interface Transcript {
@@ -53,6 +55,7 @@ interface Conversation {
   title: string;
   parentConversationId: string;
   lastModifiedMs?: number;
+  lastUserInputMs?: number;
   isActive: boolean;
 }
 
@@ -63,6 +66,7 @@ export interface RunAttribution {
 }
 
 const transcriptCache = new Map<string, { key: string; transcript: Transcript }>();
+const annotationViewCache = new Map<string, { key: string; viewMs: number }>();
 
 export function defaultAntigravityDir(): string {
   return process.env.AGY_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
@@ -108,8 +112,12 @@ function readConversations(antigravityDir: string): Map<string, Conversation> {
     }
     const db = new DatabaseSync(snapshotPath, { readOnly: true });
     try {
+      const cols = new Set(
+        db.prepare('PRAGMA table_info(conversation_summaries)').all().map((r) => trimmed(r.name)),
+      );
+      const selectInputTime = cols.has('last_user_input_time') ? ', last_user_input_time' : '';
       const rows = db.prepare(
-        'SELECT conversation_id, title, last_modified_time, parent_conversation_id, nesting_depth, not_fully_idle FROM conversation_summaries',
+        `SELECT conversation_id, title, last_modified_time, parent_conversation_id, nesting_depth, not_fully_idle${selectInputTime} FROM conversation_summaries`,
       ).all();
       for (const row of rows) {
         const id = trimmed(row.conversation_id);
@@ -118,6 +126,7 @@ function readConversations(antigravityDir: string): Map<string, Conversation> {
           title: trimmed(row.title),
           parentConversationId: trimmed(row.parent_conversation_id),
           lastModifiedMs: timestampMs(row.last_modified_time),
+          lastUserInputMs: cols.has('last_user_input_time') ? timestampMs(row.last_user_input_time) : undefined,
           isActive: row.not_fully_idle === 1 || /^(?:1|true)$/i.test(trimmed(row.not_fully_idle)),
         });
       }
@@ -210,24 +219,26 @@ function matchCliTarget(word: string): MonitorTarget | undefined {
 function collectCommands(line: string, timestamp: number, commands: CommandCall[]): void {
   if (!line.includes('ask-codex') && !line.includes('ask-dsh') && !line.includes('ask-workbuddy')) return;
   // Tokenize plain shell words without expanding anything or evaluating the command.
-  const token = /[ \t\r]+|[;\n|&]+|[<>]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s'"\\;|&<>$`\n]|[^\s'"\\;|&<>]|\\)+/gy;
+  // Match redirections (including an attached file descriptor) before shell separators.
+  const token = /[ \t\r]+|\d*(<<<|<<-?|<>|[<>]&|>>|>\||&>>?|[<>])|[;\n|&]|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s'"\\;|&<>$`\n]|[^\s'"\\;|&<>]|\\)+/gy;
   let words: string[] = [];
   let redirected = false;
+  let skipRedirectTarget = false;
+  let hasHeredoc = false;
   const record = () => {
-    if (redirected) return;
     let index = 0;
     if (words[index] === 'env') index++;
     while (/^[A-Za-z_]\w*=/.test(words[index] ?? '')) index++;
     const direct = matchCliTarget(words[index] ?? '');
     if (direct) {
-      commands.push({ target: direct, timestamp, args: words.slice(index + 1) });
+      commands.push({ target: direct, timestamp, args: words.slice(index + 1), ...(redirected ? { redirected: true } : {}) });
       return;
     }
     const launcher = (words[index] ?? '').split(/[\\/]/).pop()?.replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
     if (launcher === 'node' && index + 1 < words.length) {
       const viaNode = matchCliTarget(words[index + 1] ?? '');
       if (viaNode) {
-        commands.push({ target: viaNode, timestamp, args: words.slice(index + 2) });
+        commands.push({ target: viaNode, timestamp, args: words.slice(index + 2), ...(redirected ? { redirected: true } : {}) });
       }
     }
   };
@@ -236,16 +247,26 @@ function collectCommands(line: string, timestamp: number, commands: CommandCall[
     const word = match[0];
     consumed += word.length;
     if (/^[ \t\r]/.test(word)) continue;
-    if (word === '<' && line[consumed] === '<') return;
-    if (word === '<' || word === '>') redirected = true;
-    else if (/^[;\n|&]/.test(word)) {
+    const operator = match[1];
+    if (operator) {
+      redirected = true;
+      skipRedirectTarget = true;
+      if (operator === '<<' || operator === '<<-') hasHeredoc = true;
+    } else if (/^[;\n|&]/.test(word)) {
       record();
+      // Keep the invoking command, but never interpret heredoc contents as commands.
+      if (hasHeredoc && word === '\n') return;
       words = [];
       redirected = false;
+      skipRedirectTarget = false;
     } else {
       if (word.startsWith('#')) {
         record();
         return;
+      }
+      if (skipRedirectTarget) {
+        skipRedirectTarget = false;
+        continue;
       }
       const value = word.replace(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s'"\\;|&<>$`\n])/g, (_, single, double, escaped) => {
         if (single !== undefined) return single;
@@ -319,8 +340,48 @@ function compareWindows(a: WindowOption, b: WindowOption): number {
     || compareIds(a.conversationId, b.conversationId);
 }
 
+function readUserViewTimes(antigravityDir: string): Map<string, number> {
+  const result = new Map<string, number>();
+  const dir = resolve(antigravityDir, 'annotations');
+  let files: string[];
+  try {
+    files = readdirSync(dir).filter((f) => f.endsWith('.pbtxt'));
+  } catch {
+    return result;
+  }
+  const present = new Set<string>();
+  for (const file of files) {
+    const id = file.slice(0, -'.pbtxt'.length);
+    if (!id) continue;
+    const full = join(dir, file);
+    present.add(full);
+    try {
+      const st = statSync(full);
+      if (!st.isFile() || st.size > 65536) continue;
+      const key = `${st.mtimeMs}:${st.size}:${st.ino}`;
+      const cached = annotationViewCache.get(full);
+      if (cached?.key === key) {
+        if (cached.viewMs > 0) result.set(id, cached.viewMs);
+        continue;
+      }
+      const text = readFileSync(full, 'utf8');
+      const m = /last_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)(?:\s+nanos\s*:\s*(\d+))?/.exec(text);
+      const viewMs = m ? Number(m[1]) * 1000 + Math.floor((Number(m[2] || 0) || 0) / 1e6) : 0;
+      annotationViewCache.set(full, { key, viewMs: Number.isFinite(viewMs) ? viewMs : 0 });
+      if (viewMs > 0 && Number.isFinite(viewMs)) result.set(id, viewMs);
+    } catch {
+      annotationViewCache.delete(full);
+    }
+  }
+  for (const key of annotationViewCache.keys()) {
+    if (key.startsWith(dir + sep) && !present.has(key)) annotationViewCache.delete(key);
+  }
+  return result;
+}
+
 export function readAntigravityWindows(antigravityDir = defaultAntigravityDir()) {
   const conversations = readConversations(antigravityDir);
+  const userViewTimes = readUserViewTimes(antigravityDir);
   const brainDir = resolve(antigravityDir, 'brain');
   const transcripts = new Map<string, Transcript>();
   const logIndex = new Map<string, string[]>();
@@ -365,6 +426,82 @@ export function readAntigravityWindows(antigravityDir = defaultAntigravityDir())
     return root;
   }
 
+  function matchRunningCommandAttribution(meta: RunMeta): RunAttribution | undefined {
+    if (meta.status !== 'running' || !Number.isFinite(meta.startedAt)) return undefined;
+    const targetMode = trimmed(meta.mode).toLowerCase() || 'work';
+    const metaWorkdir = trimmed(meta.workdir)
+      ? normalizeLogPath(trimmed(meta.workdir)) ?? pathKey(resolve(trimmed(meta.workdir)))
+      : undefined;
+    const normPrompt = (s: string) => s.replace(/\s+/g, ' ').trim();
+    const rawMetaPrompt = trimmed(meta.prompt);
+    const metaPrompt = normPrompt(rawMetaPrompt);
+    const hasShellExpansion = (s: string) => /[$`]/.test(s);
+    const matchesPrompt = (rawCmdPrompt: string, cmdPrompt: string) => {
+      if (!metaPrompt || !cmdPrompt) return false;
+      if (metaPrompt === cmdPrompt) return true;
+      return (
+        targetMode === 'review' &&
+        (rawMetaPrompt.startsWith(`${rawCmdPrompt}\n\n你是终审`) ||
+          metaPrompt.startsWith(`${cmdPrompt} 你是终审`))
+      );
+    };
+    const plausibleRoots = new Set<string>();
+    const candidates: Array<{
+      id: string;
+      root: string;
+      promptMatched: boolean;
+      workdirMatched: boolean;
+      distance: number;
+    }> = [];
+    for (const [id, transcript] of transcripts.entries()) {
+      for (const cmd of transcript.commands) {
+        if (cmd.target !== meta.target) continue;
+        const distance = Math.abs(cmd.timestamp - meta.startedAt);
+        if (distance > LOG_TIME_MARGIN_MS) continue;
+        const root = resolveRoot(id);
+        // Redirected and unparseable commands are evidence of ambiguity only.
+        const shape = cmd.redirected ? undefined : parseCommandShape(cmd.args);
+        if (!shape) {
+          plausibleRoots.add(root);
+          continue;
+        }
+        if (shape.mode !== targetMode) continue;
+        let workdirMatched = false;
+        if (shape.workdir) {
+          if (hasShellExpansion(shape.workdir)) {
+            plausibleRoots.add(root);
+            continue;
+          }
+          if (metaWorkdir && (isAbsolute(shape.workdir) || /^[A-Za-z]:[\\/]/.test(shape.workdir))) {
+            const cmdDir = normalizeLogPath(shape.workdir) ?? pathKey(resolve(shape.workdir));
+            if (cmdDir !== metaWorkdir) continue;
+            workdirMatched = true;
+          }
+        }
+        const rawCmdPrompt = shape.prompt ? shape.prompt.trim() : '';
+        const cmdPrompt = normPrompt(rawCmdPrompt);
+        let promptMatched = false;
+        if (metaPrompt) {
+          if (!cmdPrompt || hasShellExpansion(rawCmdPrompt)) {
+            plausibleRoots.add(root);
+            continue;
+          }
+          if (!matchesPrompt(rawCmdPrompt, cmdPrompt)) continue;
+          promptMatched = true;
+        }
+        plausibleRoots.add(root);
+        candidates.push({ id, root, promptMatched, workdirMatched, distance });
+      }
+    }
+    // Attribute ONLY when every un-eliminated concurrent command belongs to a single unique root window.
+    if (plausibleRoots.size !== 1 || !candidates.length) return undefined;
+    candidates.sort(
+      (a, b) => Number(b.workdirMatched) - Number(a.workdirMatched) || a.distance - b.distance || compareIds(a.id, b.id),
+    );
+    const chosen = candidates[0];
+    return { conversationId: chosen.id, rootConversationId: chosen.root, fromSubagent: chosen.id !== chosen.root };
+  }
+
   function resolveAttribution(meta: RunMeta): RunAttribution | undefined {
     const directId = trimmed(meta.agyConversationId);
     const declaredRoot = trimmed(meta.agyRootConversationId);
@@ -374,7 +511,7 @@ export function readAntigravityWindows(antigravityDir = defaultAntigravityDir())
     }
     const logPath = normalizeLogPath(trimmed(meta.logPath));
     const candidates = logPath ? logIndex.get(logPath) : undefined;
-    if (!candidates) return undefined;
+    if (!candidates) return matchRunningCommandAttribution(meta);
 
     const ranked = candidates.map((id) => {
       const transcript = transcripts.get(id)!;
@@ -417,11 +554,34 @@ export function readAntigravityWindows(antigravityDir = defaultAntigravityDir())
       const window = windows.get(id);
       if (!window) continue;
       window.runCount++;
-      if (!conversations.has(id) && !transcripts.has(id)) {
+      if (Number.isFinite(meta.startedAt)) {
         window.lastModifiedMs = Math.max(window.lastModifiedMs, meta.startedAt);
       }
     }
-    const sorted = [...windows.values()].sort(compareWindows);
+    let maxUserViewMs = 0;
+    const rankMeta = new Map<string, { lastUserViewMs: number; lastUserInputMs: number }>();
+    for (const id of windows.keys()) {
+      const viewMs = userViewTimes.get(id) ?? 0;
+      const inputMs = conversations.get(id)?.lastUserInputMs ?? 0;
+      if (viewMs > maxUserViewMs) maxUserViewMs = viewMs;
+      rankMeta.set(id, { lastUserViewMs: viewMs, lastUserInputMs: inputMs });
+    }
+    const isRecentlyViewed = (id: string) => {
+      if (maxUserViewMs <= 0) return false;
+      const viewMs = rankMeta.get(id)?.lastUserViewMs ?? 0;
+      return viewMs > 0 && maxUserViewMs - viewMs <= RECENT_VIEW_TIE_MS;
+    };
+    const sorted = [...windows.values()].sort((a, b) => {
+      const recentViewDiff = Number(isRecentlyViewed(b.conversationId)) - Number(isRecentlyViewed(a.conversationId));
+      if (recentViewDiff) return recentViewDiff;
+      const ra = rankMeta.get(a.conversationId);
+      const rb = rankMeta.get(b.conversationId);
+      const inputDiff = (rb?.lastUserInputMs ?? 0) - (ra?.lastUserInputMs ?? 0);
+      if (inputDiff) return inputDiff;
+      const rawViewDiff = (rb?.lastUserViewMs ?? 0) - (ra?.lastUserViewMs ?? 0);
+      if (rawViewDiff) return rawViewDiff;
+      return compareWindows(a, b);
+    });
     const defaultWindowId = sorted[0]?.conversationId ?? ALL_WINDOWS_ID;
     const activeWindowId = requestedWindowId || defaultWindowId;
     const pinned = sorted.filter((window) => window.runCount > 0 || window.conversationId === activeWindowId);
@@ -495,7 +655,7 @@ export function recoverPromptFromTranscript(
   let nearestPrompt: string | undefined;
   let nearestDistance = PROMPT_TIME_MARGIN_MS;
   for (const command of transcript?.commands ?? []) {
-    if (command.target !== target) continue;
+    if (command.redirected || command.target !== target) continue;
     const distance = Math.abs(command.timestamp - startedAt);
     if (distance > nearestDistance || (nearestPrompt && distance === nearestDistance)) continue;
     const shape = parseCommandShape(command.args);

@@ -1,27 +1,15 @@
 import esbuild from 'esbuild';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
-const PLUGINS_DIR = process.env.GEMINI_PLUGINS_DIR || join(homedir(), '.gemini', 'config', 'plugins');
 
 const TARGETS = [
   {
-    target: 'dsh',
-    title: 'DSH 监控',
-    outDir: join(PLUGINS_DIR, 'ask-dsh', 'dist'),
-  },
-  {
-    target: 'codex',
-    title: 'Codex 监控',
-    outDir: join(PLUGINS_DIR, 'ask-codex', 'dist'),
-  },
-  {
-    target: 'workbuddy',
-    title: 'WorkBuddy 监控',
-    outDir: join(PLUGINS_DIR, 'ask-workbuddy', 'dist'),
+    target: 'all',
+    title: 'Ask 监控',
+    outDir: join(ROOT, '../plugins/ask-suite/dist'),
   },
 ];
 

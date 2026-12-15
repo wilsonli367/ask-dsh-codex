@@ -1,5 +1,9 @@
 export type MonitorTarget = 'dsh' | 'codex' | 'workbuddy';
 
+export type MonitorServerTarget = MonitorTarget | 'all';
+
+export const MONITOR_TARGETS: readonly MonitorTarget[] = ['codex', 'dsh', 'workbuddy'];
+
 export type RunStatus = 'running' | 'completed' | 'failed' | 'aborted';
 
 export const ALL_WINDOWS_ID = '__all__';
@@ -109,13 +113,24 @@ export interface RunDetail {
   diff: WorkdirDiff;
 }
 
-export interface MonitorPayload {
+export interface OtherRunningRun {
   target: MonitorTarget;
+  runId: string;
+  windowId: string;
+  windowTitle: string;
+  mode: string;
+  workdir: string;
+  startedAt: number;
+}
+
+export interface MonitorPayload {
+  target: MonitorServerTarget;
   runs: RunSummary[];
   detail?: RunDetail | null;
   windows: WindowOption[];
   activeWindowId: string;
   explicitWindow?: boolean;
+  otherRunningRun?: OtherRunningRun | null;
 }
 
 export type CodexEffort = 'low' | 'medium' | 'high' | 'xhigh';
@@ -126,9 +141,14 @@ export interface CodexMonitorConfig {
   effort: CodexEffort;
 }
 
+export type DshEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
 export interface ProviderModelOption {
   id: string;
   name: string;
+  supportedEfforts?: DshEffort[];
+  defaultEffort?: DshEffort;
+  canDisableThinking?: boolean;
 }
 
 export interface ProviderCatalogEntry {
@@ -143,6 +163,9 @@ export interface DshMonitorConfig {
   provider: string;
   workProvider?: string;
   reviewProvider?: string;
+  effort?: DshEffort | '';
+  workEffort?: DshEffort | '';
+  reviewEffort?: DshEffort | '';
 }
 
 export type WorkbuddyEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -171,7 +194,17 @@ export interface ConfigPayload {
   desktopDefault?: {
     provider: string;
     model: string;
+    effort?: DshEffort;
   };
   workbuddyModels?: WorkbuddyModelOption[];
   configPath: string;
+}
+
+export interface AllConfigPayload {
+  target: "all";
+  configs: {
+    codex: ConfigPayload;
+    dsh: ConfigPayload;
+    workbuddy: ConfigPayload;
+  };
 }

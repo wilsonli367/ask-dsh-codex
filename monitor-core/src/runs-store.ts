@@ -22,17 +22,51 @@ import {
   isPidAlive,
   parseEventsByTarget,
   reconcileMetaStatus,
+  type ParsedEvents,
 } from './parsers.js';
 import {
   ALL_WINDOWS_ID,
+  MONITOR_TARGETS,
   type MonitorPayload,
+  type MonitorServerTarget,
   type MonitorTarget,
+  type OtherRunningRun,
   type RunDetail,
   type RunMeta,
   type RunSummary,
+  type WindowOption,
 } from './types.js';
 
 const SAFE_ID = /^[A-Za-z0-9._-]+$/;
+const MAX_PARSED_RUN_CACHE = 500;
+const MAX_PARSED_RUN_CACHE_BYTES = 16 * 1024 * 1024;
+const parsedRunCache = new Map<string, { key: string; bytes: number; parsed: ParsedEvents }>();
+let parsedRunCacheBytes = 0;
+
+function estimateParsedBytes(parsed: ParsedEvents): number {
+  return Buffer.byteLength(JSON.stringify(parsed), 'utf8');
+}
+
+function setParsedRunCache(fileReal: string, key: string, parsed: ParsedEvents): void {
+  const prev = parsedRunCache.get(fileReal);
+  if (prev) {
+    parsedRunCacheBytes -= prev.bytes;
+    parsedRunCache.delete(fileReal);
+  }
+  const bytes = estimateParsedBytes(parsed);
+  if (bytes > MAX_PARSED_RUN_CACHE_BYTES) return;
+  while (
+    parsedRunCache.size >= MAX_PARSED_RUN_CACHE ||
+    (parsedRunCacheBytes + bytes > MAX_PARSED_RUN_CACHE_BYTES && parsedRunCache.size > 0)
+  ) {
+    const oldest = parsedRunCache.entries().next().value;
+    if (!oldest) break;
+    parsedRunCacheBytes -= oldest[1].bytes;
+    parsedRunCache.delete(oldest[0]);
+  }
+  parsedRunCache.set(fileReal, { key, bytes, parsed });
+  parsedRunCacheBytes += bytes;
+}
 
 export function defaultBaseDir(target: MonitorTarget): string {
   if (target === 'dsh') {
@@ -125,7 +159,7 @@ function buildSummary(
           : status === 'aborted'
             ? '已中止'
             : '执行失败',
-    usage: parsed.usage,
+    usage: { ...parsed.usage },
     ...attribution,
   };
 }
@@ -137,7 +171,9 @@ interface WindowQuery {
 
 interface MonitorQuery extends WindowQuery {
   baseDir?: string;
+  baseDirs?: Partial<Record<MonitorTarget, string>>;
   runId?: string;
+  runTarget?: MonitorTarget;
   limit?: number;
   explicitWindow?: boolean;
   preferRunWindow?: boolean;
@@ -147,6 +183,21 @@ interface MonitorQuery extends WindowQuery {
 interface IndexedRun {
   meta: RunMeta;
   attribution?: RunAttribution;
+}
+
+interface LocatedRun extends IndexedRun {
+  target: MonitorTarget;
+  baseDir: string;
+  runsDir: string;
+}
+
+interface SharedRunView {
+  antigravityDir: string;
+  indexedRuns: LocatedRun[];
+  scoped: LocatedRun[];
+  windows: WindowOption[];
+  activeWindowId: string;
+  windowRequested: boolean;
 }
 
 function readRunMetas(target: MonitorTarget, baseDir: string, runsDir: string): RunMeta[] {
@@ -175,12 +226,15 @@ function createRunView(target: MonitorTarget, {
   windowId,
   runId,
   preferRunWindow,
-}: MonitorQuery) {
+}: MonitorQuery): SharedRunView & { baseDir: string; runsDir: string } {
   const runsDir = runsDirOf(baseDir);
   const index = readAntigravityWindows(antigravityDir);
-  const indexedRuns = readRunMetas(target, baseDir, runsDir).map((meta) => ({
+  const indexedRuns: LocatedRun[] = readRunMetas(target, baseDir, runsDir).map((meta) => ({
     meta,
     attribution: index.resolveAttribution(meta),
+    target,
+    baseDir,
+    runsDir,
   }));
   const matchedRun = preferRunWindow && runId
     ? indexedRuns.find(({ meta }) => meta.runId === runId)
@@ -205,19 +259,91 @@ function createRunView(target: MonitorTarget, {
   const scoped = indexedRuns.filter(({ attribution }) => (
     activeWindowId === ALL_WINDOWS_ID || attribution?.rootConversationId === activeWindowId
   ));
-  return { baseDir, antigravityDir, runsDir, scoped, windows, activeWindowId, windowRequested: Boolean(requested) };
+  return { baseDir, antigravityDir, runsDir, indexedRuns, scoped, windows, activeWindowId, windowRequested: Boolean(requested) };
 }
 
-type RunView = ReturnType<typeof createRunView>;
-
-function parseRun(target: MonitorTarget, { meta }: IndexedRun, runsDir: string) {
-  const eventsText = readTextWithinDir(runsDir, join(runsDir, meta.runId + '.events.jsonl'));
-  return parseEventsByTarget(target, eventsText, meta);
+function createAllRunView({
+  baseDirs,
+  antigravityDir = defaultAntigravityDir(),
+  windowId,
+  runId,
+  runTarget,
+  preferRunWindow,
+}: MonitorQuery): SharedRunView {
+  const index = readAntigravityWindows(antigravityDir);
+  const indexedRuns: LocatedRun[] = [];
+  for (const target of MONITOR_TARGETS) {
+    const baseDir = baseDirs?.[target] ?? defaultBaseDir(target);
+    const runsDir = runsDirOf(baseDir);
+    for (const meta of readRunMetas(target, baseDir, runsDir)) {
+      indexedRuns.push({
+        meta,
+        attribution: index.resolveAttribution(meta),
+        target,
+        baseDir,
+        runsDir,
+      });
+    }
+  }
+  const matchedRun = preferRunWindow && runId
+    ? indexedRuns.find(({ meta }) => meta.runId === runId && (!runTarget || meta.target === runTarget))
+    : undefined;
+  const runWindow = matchedRun
+    ? (matchedRun.attribution?.rootConversationId ?? ALL_WINDOWS_ID)
+    : undefined;
+  const requested = windowId?.trim() || runWindow;
+  const resolveRequestedRoot = (id: string): string => {
+    const fromDb = index.resolveRoot(id);
+    if (fromDb !== id) return fromDb;
+    const fromMeta = indexedRuns.find(({ meta }) => (
+      typeof meta.agyConversationId === 'string' && meta.agyConversationId.trim() === id
+      && typeof meta.agyRootConversationId === 'string' && meta.agyRootConversationId.trim()
+    ))?.attribution?.rootConversationId;
+    return fromMeta || fromDb;
+  };
+  const { windows, activeWindowId } = index.windowOptions(
+    indexedRuns,
+    requested && requested !== ALL_WINDOWS_ID ? resolveRequestedRoot(requested) : requested,
+  );
+  const scoped = indexedRuns.filter(({ attribution }) => (
+    activeWindowId === ALL_WINDOWS_ID || attribution?.rootConversationId === activeWindowId
+  ));
+  return { antigravityDir, indexedRuns, scoped, windows, activeWindowId, windowRequested: Boolean(requested) };
 }
 
-function listSummaries(target: MonitorTarget, view: RunView): RunSummary[] {
+function parseRun(target: MonitorTarget, { meta }: IndexedRun, runsDir: string): ParsedEvents {
+  const candidatePath = join(runsDir, meta.runId + '.events.jsonl');
+  try {
+    if (isRealDir(runsDir)) {
+      const rootReal = realpathSync(runsDir);
+      const lst = lstatSync(candidatePath);
+      if (!lst.isSymbolicLink() && lst.isFile()) {
+        const fileReal = realpathSync(candidatePath);
+        if (isWithinDir(rootReal, fileReal)) {
+          const key = `${target}|${meta.status}|${meta.sessionId || ''}|${meta.workdir || ''}|${lst.mtimeMs}|${lst.size}|${lst.ino}`;
+          const cached = parsedRunCache.get(fileReal);
+          if (cached?.key === key) {
+            // Touch for LRU eviction order.
+            parsedRunCache.delete(fileReal);
+            parsedRunCache.set(fileReal, cached);
+            return cached.parsed;
+          }
+          const eventsText = readFileSync(fileReal, 'utf8');
+          const parsed = parseEventsByTarget(target, eventsText, meta);
+          setParsedRunCache(fileReal, key, parsed);
+          return parsed;
+        }
+      }
+    }
+  } catch {
+    // Fall through to empty parse below.
+  }
+  return parseEventsByTarget(target, '', meta);
+}
+
+function listSummaries(view: SharedRunView): RunSummary[] {
   const summaries = view.scoped.map((entry) => (
-    buildSummary(target, entry.meta, parseRun(target, entry, view.runsDir), entry.attribution)
+    buildSummary(entry.target, entry.meta, parseRun(entry.target, entry, entry.runsDir), entry.attribution)
   ));
   return summaries.sort((a, b) => {
     if (view.activeWindowId === ALL_WINDOWS_ID) {
@@ -236,7 +362,7 @@ export function listRuns(
   options: WindowQuery = {},
 ): RunSummary[] {
   const view = createRunView(target, { ...options, baseDir, windowId: options.windowId?.trim() || ALL_WINDOWS_ID });
-  return listSummaries(target, view).slice(0, limit);
+  return listSummaries(view).slice(0, limit);
 }
 
 /** Load full detail (timeline, final output, usage, git diff) for a runId or latest run. */
@@ -247,33 +373,42 @@ export async function getRunDetail(
   options: WindowQuery = {},
 ): Promise<RunDetail | null> {
   const view = createRunView(target, { ...options, baseDir, windowId: options.windowId?.trim() || ALL_WINDOWS_ID });
-  return readDetail(target, view, view.activeWindowId === ALL_WINDOWS_ID && runId && !SAFE_ID.test(runId) ? undefined : runId);
+  return readDetail(view, view.activeWindowId === ALL_WINDOWS_ID && runId && !SAFE_ID.test(runId) ? undefined : runId);
 }
 
 async function readDetail(
-  target: MonitorTarget,
-  view: RunView,
+  view: SharedRunView,
   runId?: string,
   orderedRuns?: RunSummary[],
+  runTarget?: MonitorTarget,
 ): Promise<RunDetail | null> {
-  let chosen: IndexedRun | undefined;
+  let chosen: LocatedRun | undefined;
   if (runId || orderedRuns || view.activeWindowId === ALL_WINDOWS_ID) {
-    const chosenId = runId || (orderedRuns ?? listSummaries(target, view))[0]?.runId;
-    chosen = view.scoped.find(({ meta }) => meta.runId === chosenId);
+    const firstSummary = runId ? undefined : (orderedRuns?.[0] ?? listSummaries(view)[0]);
+    const chosenId = runId || firstSummary?.runId;
+    const chosenTarget = runId ? runTarget : firstSummary?.target;
+    if (chosenId) {
+      chosen = view.scoped.find(({ meta }) => (
+        meta.runId === chosenId && (!chosenTarget || meta.target === chosenTarget)
+      ));
+    }
   } else {
-    chosen = view.scoped.reduce<IndexedRun | undefined>((latest, entry) => (
+    chosen = view.scoped.reduce<LocatedRun | undefined>((latest, entry) => (
       !latest || entry.meta.startedAt > latest.meta.startedAt ? entry : latest
     ), undefined);
   }
   if (!chosen) return null;
+  return readLocatedDetail(view, chosen);
+}
 
-  const { meta, attribution } = chosen;
-  const parsed = parseRun(target, chosen, view.runsDir);
+async function readLocatedDetail(view: SharedRunView, chosen: LocatedRun): Promise<RunDetail> {
+  const { meta, attribution, target, baseDir } = chosen;
+  const parsed = parseRun(target, chosen, chosen.runsDir);
   const summary = buildSummary(target, meta, parsed, attribution);
 
   let finalText = parsed.finalText;
   if (!finalText && meta.outPath) {
-    finalText = readTextWithinDir(resolve(view.baseDir), meta.outPath).trim();
+    finalText = readTextWithinDir(resolve(baseDir), meta.outPath).trim();
   }
   const metaPrompt = typeof meta.prompt === 'string' ? meta.prompt.trim() : '';
   const conversationId = attribution?.conversationId || attribution?.rootConversationId;
@@ -287,26 +422,69 @@ async function readDetail(
 
   return {
     summary,
-    timeline: parsed.timeline,
+    timeline: parsed.timeline.map((item) => ({ ...item })),
     ...(prompt ? { prompt, promptSource: metaPrompt ? 'meta' : 'transcript' } : {}),
     finalText,
     diff,
   };
 }
 
+function findOtherRunningRun(view: SharedRunView, scopedRuns: RunSummary[]): OtherRunningRun | undefined {
+  if (view.activeWindowId === ALL_WINDOWS_ID) return undefined;
+  if (scopedRuns.some((r) => r.status === 'running')) return undefined;
+  let newestAttributed: LocatedRun | undefined;
+  let newestExternal: LocatedRun | undefined;
+  for (const entry of view.indexedRuns) {
+    if (entry.attribution?.rootConversationId === view.activeWindowId) continue;
+    if (reconcileMetaStatus(entry.meta) !== 'running') continue;
+    const parsed = parseRun(entry.target, entry, entry.runsDir);
+    if (parsed.derivedStatus && !isPidAlive(entry.meta.pid)) continue;
+    if (entry.attribution?.rootConversationId) {
+      if (!newestAttributed || entry.meta.startedAt > newestAttributed.meta.startedAt) {
+        newestAttributed = entry;
+      }
+    } else if (!newestExternal || entry.meta.startedAt > newestExternal.meta.startedAt) {
+      newestExternal = entry;
+    }
+  }
+  const newest = newestAttributed ?? newestExternal;
+  if (!newest) return undefined;
+  const windowId = newest.attribution?.rootConversationId ?? ALL_WINDOWS_ID;
+  const matchedWin = windowId !== ALL_WINDOWS_ID
+    ? view.windows.find((w) => w.conversationId === windowId)
+    : undefined;
+  const windowTitle = windowId === ALL_WINDOWS_ID
+    ? '外部/未归属'
+    : matchedWin?.title || windowId.slice(0, 8);
+  return {
+    target: newest.meta.target,
+    runId: newest.meta.runId,
+    windowId,
+    windowTitle,
+    mode: newest.meta.mode || 'work',
+    workdir: newest.meta.workdir || '',
+    startedAt: newest.meta.startedAt,
+  };
+}
+
 export async function getMonitorSnapshot(
-  target: MonitorTarget,
+  target: MonitorServerTarget,
   options: MonitorQuery = {},
 ): Promise<MonitorPayload> {
-  const view = createRunView(target, options);
-  const runs = listSummaries(target, view);
+  const view = target === 'all' ? createAllRunView(options) : createRunView(target, options);
+  const runs = listSummaries(view);
   const limit = options.limit ?? 30;
-  const detail = options.includeDetail === false ? undefined : await readDetail(target, view, options.runId, runs);
+  const detail = options.includeDetail === false
+    ? undefined
+    : await readDetail(view, options.runId, runs, target === 'all' ? options.runTarget : undefined);
   const pagedRuns = runs.slice(0, limit);
-  if (detail && !pagedRuns.some((r) => r.runId === detail.summary.runId)) {
+  if (detail && !pagedRuns.some((r) => (
+    r.runId === detail.summary.runId && r.target === detail.summary.target
+  ))) {
     if (pagedRuns.length >= limit && pagedRuns.length > 0) pagedRuns[pagedRuns.length - 1] = detail.summary;
     else pagedRuns.push(detail.summary);
   }
+  const otherRunningRun = findOtherRunningRun(view, runs);
   return {
     target,
     runs: pagedRuns,
@@ -314,6 +492,7 @@ export async function getMonitorSnapshot(
     windows: view.windows,
     activeWindowId: view.activeWindowId,
     explicitWindow: options.explicitWindow ?? view.windowRequested,
+    ...(otherRunningRun ? { otherRunningRun } : {}),
   };
 }
 

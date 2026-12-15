@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,14 +9,14 @@ import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { build } from 'esbuild';
-import { defaultAntigravityDir } from '../src/agy-windows.ts';
-import { discoverSuggestions, getConfigPayload, loadConfig, resetConfig, saveConfig } from '../src/config-store.ts';
+import { defaultAntigravityDir, recoverPromptFromTranscript } from '../src/agy-windows.ts';
+import { discoverSuggestions, getAllConfigPayload, getConfigPayload, loadConfig, resetAllConfig, resetConfig, saveAllConfig, saveConfig } from '../src/config-store.ts';
 import { collectWorkdirDiff } from '../src/git-diff.ts';
 import { fitPayloadUnderLimit } from '../src/payload-limit.ts';
 import { getTargetConfig } from '../src/mcp-server-target.ts';
 import { parseCodexEvents, parseDshEvents, parseEventsByTarget, parseWorkbuddyEvents } from '../src/parsers.ts';
 import { abortRun, defaultBaseDir, getMonitorSnapshot, getRunDetail, listRuns, matchesTargetExecutable } from '../src/runs-store.ts';
-import { ALL_WINDOWS_ID } from '../src/types.ts';
+import { ALL_WINDOWS_ID, MONITOR_TARGETS } from '../src/types.ts';
 
 const STARTED_AT = Date.parse('2026-12-07T12:00:00Z');
 
@@ -857,7 +857,16 @@ test('payload limits preserve the selected window, first fifteen windows and pro
 
 const defaultConfigs = {
   codex: { workModel: 'gpt-6.2-sol', reviewModel: 'gpt-6.2-astra', effort: 'high' },
-  dsh: { workModel: 'deepseek-v4.1-flash', reviewModel: 'deepseek-v4-pro', provider: '', workProvider: '', reviewProvider: '' },
+  dsh: {
+    workModel: 'deepseek-v4.1-flash',
+    reviewModel: 'deepseek-v4-pro',
+    provider: '',
+    workProvider: '',
+    reviewProvider: '',
+    effort: '',
+    workEffort: '',
+    reviewEffort: '',
+  },
   workbuddy: { workModel: 'hy4flash-free', reviewModel: 'hy4flash-free', effort: 'high' },
 };
 
@@ -877,7 +886,15 @@ for (const target of ['codex', 'dsh']) {
       ...input,
       workModel: 'test/work-v1:fast',
       reviewModel: 'test/review_v2',
-      ...(target === 'dsh' ? { workProvider: input.provider, reviewProvider: input.provider } : {}),
+      ...(target === 'dsh'
+        ? {
+          workProvider: input.provider,
+          reviewProvider: input.provider,
+          effort: '',
+          workEffort: '',
+          reviewEffort: '',
+        }
+        : {}),
     };
     const initial = getConfigPayload(target, baseDir, clientHomeDir);
     assert.deepEqual(initial.defaults, defaults);
@@ -1055,8 +1072,9 @@ test('DSH config stores independent providers and reads legacy and partially inv
   const clientHomeDir = join(root, 'client');
   const configPath = join(baseDir, 'config.json');
   const models = { workModel: 'work/model', reviewModel: 'review/model' };
+  const emptyEfforts = { effort: '', workEffort: '', reviewEffort: '' };
   const input = { ...models, provider: 'legacy', workProvider: 'workbuddy-global', reviewProvider: 'deepseek-official' };
-  const config = { ...input, provider: input.workProvider };
+  const config = { ...input, provider: input.workProvider, ...emptyEfforts };
   assert.deepEqual(saveConfig('dsh', input, baseDir, clientHomeDir).config, config);
   assert.deepEqual(loadConfig('dsh', baseDir), config);
 
@@ -1069,15 +1087,15 @@ test('DSH config stores independent providers and reads legacy and partially inv
 
   const legacy = { ...models, provider: 'legacy' };
   writeFileSync(configPath, JSON.stringify(legacy));
-  assert.deepEqual(loadConfig('dsh', baseDir), { ...legacy, workProvider: 'legacy', reviewProvider: 'legacy' });
+  assert.deepEqual(loadConfig('dsh', baseDir), { ...legacy, workProvider: 'legacy', reviewProvider: 'legacy', ...emptyEfforts });
   assert.deepEqual(saveConfig('dsh', { ...legacy, workProvider: '' }, baseDir, clientHomeDir).config, {
-    ...models, provider: '', workProvider: '', reviewProvider: 'legacy',
+    ...models, provider: '', workProvider: '', reviewProvider: 'legacy', ...emptyEfforts,
   });
 
   writeFileSync(configPath, JSON.stringify({ ...legacy, workProvider: 'bad provider', reviewProvider: 'valid-review' }));
-  assert.deepEqual(loadConfig('dsh', baseDir), { ...models, provider: '', workProvider: '', reviewProvider: 'valid-review' });
+  assert.deepEqual(loadConfig('dsh', baseDir), { ...models, provider: '', workProvider: '', reviewProvider: 'valid-review', ...emptyEfforts });
   writeFileSync(configPath, JSON.stringify({ ...legacy, workProvider: 'valid-work', reviewProvider: 42 }));
-  assert.deepEqual(loadConfig('dsh', baseDir), { ...models, provider: 'valid-work', workProvider: 'valid-work', reviewProvider: '' });
+  assert.deepEqual(loadConfig('dsh', baseDir), { ...models, provider: 'valid-work', workProvider: 'valid-work', reviewProvider: '', ...emptyEfforts });
 });
 
 test('config-store rejects symlink writes and preserves the links on read and reset', (t) => {
@@ -1498,9 +1516,11 @@ for (const cfg of [
         workModel: 'stdio/work', reviewModel: 'stdio/review',
         ...(cfg.target === 'codex' ? { effort: 'low' }
           : cfg.target === 'workbuddy' ? { effort: 'minimal' }
-            : { workProvider: 'stdio-provider', reviewProvider: 'deepseek-official' }),
+            : { workProvider: 'stdio-provider', reviewProvider: 'deepseek-official', workEffort: 'low', reviewEffort: 'xhigh' }),
       };
-      const config = cfg.target === 'dsh' ? { ...input, provider: input.workProvider } : input;
+      const config = cfg.target === 'dsh'
+        ? { ...input, provider: input.workProvider, effort: input.workEffort }
+        : input;
       assert.deepEqual(await call(saveConfigTool, input), { ok: true, ...initial, config });
       assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), config);
       assert.deepEqual(await call(getConfigTool, {}), { ...initial, config });
@@ -1509,12 +1529,10 @@ for (const cfg of [
       });
       assert.equal(refused.isError, true);
       assert.match(refused.content[0].text, /工作模型/);
-      if (cfg.target !== 'dsh') {
-        const invalidEffort = await client.callTool({
-          name: saveConfigTool, arguments: { ...config, effort: 'ultra' },
-        });
-        assert.equal(invalidEffort.isError, true);
-      }
+      const invalidEffort = await client.callTool({
+        name: saveConfigTool, arguments: { ...config, effort: 'ultra', ...(cfg.target === 'dsh' ? { workEffort: 'ultra' } : {}) },
+      });
+      assert.equal(invalidEffort.isError, true);
       const wrongType = await client.callTool({
         name: saveConfigTool, arguments: { ...config, workModel: 42 },
       });
@@ -1620,4 +1638,1064 @@ test('protectedNativeDirs blocks exact overlap when CODEBUDDY_HOME and baseDir b
     () => resetConfig('workbuddy', homedir(), homedir()),
     /受保护/,
   );
+});
+
+test('config-store parses DSH upstream reasoning tiers and saves per-role workEffort/reviewEffort', (t) => {
+  const { root, baseDir } = fixture(t);
+  const dshHome = join(root, 'dsh');
+  const patchDir = join(dshHome, 'profiles', 'desktop');
+  mkdirSync(patchDir, { recursive: true });
+  writeFileSync(join(patchDir, 'cordis.patch.yml'), [
+    '- id: agent-default-model',
+    '  config:',
+    '    provider: workbuddy',
+    '    model: deepseek-v4.1-flash',
+    '    reasoningEffort: high',
+    '- id: dsh-connect-workbuddy',
+    '  config:',
+    '    regions:',
+    '      cn:',
+    '        enabled: true',
+    '        lastCatalog:',
+    '          - id: deepseek-v4.1-flash',
+    '            name: DeepSeek-V4.1-Flash',
+    '            reasoning:',
+    '              supportedEfforts:',
+    '                - low',
+    '                - high',
+    '                - max',
+    '              defaultEffort: high',
+    '              canDisableThinking: false',
+    '              offRefused: true',
+    '          - id: glm-5.4',
+    '            name: GLM-5.4',
+    '            reasoning:',
+    '              supportedEfforts:',
+    '                - low',
+    '                - high',
+    '                - max',
+    '              defaultEffort: high',
+    '              canDisableThinking: true',
+    '          - id: hy4std',
+    '            name: Hy4',
+    '            reasoning:',
+    '              supportedEfforts:',
+    '                - high',
+    '              defaultEffort: high',
+    '              canDisableThinking: false',
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    '      custom-ai:',
+    '        displayName: Custom AI',
+    '        models:',
+    '          - id: custom-reasoner',
+    '            name: Custom Reasoner',
+    '            reasoningEfforts:',
+    '              high: high',
+    '              low: low',
+    '          - id: custom-plain',
+    '            name: Custom Plain',
+    '            reasoningEfforts: false',
+    '          - id: custom-unknown',
+    '            name: Custom Unknown',
+  ].join('\n') + '\n');
+
+  const suggestions = discoverSuggestions('dsh', baseDir, dshHome);
+  assert.deepEqual(suggestions.desktopDefault, {
+    provider: 'workbuddy',
+    model: 'deepseek-v4.1-flash',
+    effort: 'high',
+  });
+  const wb = suggestions.providerCatalog.find((p) => p.id === 'workbuddy');
+  assert.ok(wb);
+  assert.deepEqual(wb.models.find((m) => m.id === 'deepseek-v4.1-flash'), {
+    id: 'deepseek-v4.1-flash',
+    name: 'DeepSeek-V4.1-Flash',
+    supportedEfforts: ['low', 'high', 'max'],
+    defaultEffort: 'high',
+    canDisableThinking: false,
+  });
+  assert.deepEqual(wb.models.find((m) => m.id === 'glm-5.4'), {
+    id: 'glm-5.4',
+    name: 'GLM-5.4',
+    supportedEfforts: ['off', 'low', 'high', 'max'],
+    defaultEffort: 'high',
+    canDisableThinking: true,
+  });
+  assert.deepEqual(wb.models.find((m) => m.id === 'hy4std'), {
+    id: 'hy4std',
+    name: 'Hy4',
+    supportedEfforts: ['high'],
+    defaultEffort: 'high',
+    canDisableThinking: false,
+  });
+
+  const custom = suggestions.providerCatalog.find((p) => p.id === 'custom-ai');
+  assert.ok(custom);
+  assert.deepEqual(custom.models.find((m) => m.id === 'custom-reasoner'), {
+    id: 'custom-reasoner',
+    name: 'Custom Reasoner',
+    supportedEfforts: ['low', 'high'],
+  });
+  assert.deepEqual(custom.models.find((m) => m.id === 'custom-plain'), {
+    id: 'custom-plain',
+    name: 'Custom Plain',
+    supportedEfforts: [],
+  });
+  assert.deepEqual(custom.models.find((m) => m.id === 'custom-unknown'), {
+    id: 'custom-unknown',
+    name: 'Custom Unknown',
+  });
+
+  const saved = saveConfig('dsh', {
+    workModel: 'deepseek-v4.1-flash',
+    reviewModel: 'deepseek-v4-pro',
+    workProvider: 'workbuddy',
+    reviewProvider: 'workbuddy',
+    workEffort: 'low',
+    reviewEffort: 'xhigh',
+  }, baseDir, dshHome);
+  assert.equal(saved.config.workEffort, 'low');
+  assert.equal(saved.config.reviewEffort, 'xhigh');
+  assert.equal(saved.config.effort, 'low');
+  assert.deepEqual(loadConfig('dsh', baseDir), saved.config);
+
+  assert.throws(
+    () => saveConfig('dsh', { ...saved.config, workEffort: 'ultra' }, baseDir, dshHome),
+    /思考强度/,
+  );
+  assert.throws(
+    () => saveConfig('dsh', { ...saved.config, reviewEffort: 'bad' }, baseDir, dshHome),
+    /思考强度/,
+  );
+});
+
+test('startup pid:0 grace, live command-call attribution, otherRunningRun, and parseRun cache refresh', async (t) => {
+  const options = fixture(t);
+  const { root, baseDir, antigravityDir } = options;
+  const addConversation = createConversationDb(t, antigravityDir);
+  addConversation('win-old', { title: '旧窗口', active: false, modified: STARTED_AT + 100 });
+  addConversation('win-new', { title: '新派发窗口', active: false, modified: STARTED_AT + 50 });
+
+  // 1. Fresh pid:0 running meta should stay 'running' during startup grace; stale pid:0 becomes 'aborted'.
+  const now = Date.now();
+  writeRun(baseDir, 'fresh-starting', {
+    agyConversationId: 'win-new',
+    workdir: root,
+    status: 'running',
+    pid: 0,
+    startedAt: now - 1000,
+  });
+  writeRun(baseDir, 'stale-zero-pid', {
+    agyConversationId: 'win-old',
+    status: 'running',
+    pid: 0,
+    startedAt: now - 60_000,
+  });
+
+  // Because win-new has a newer startedAt, windowOptions bumps its lastModifiedMs above win-old.
+  const autoSnap = await getMonitorSnapshot('codex', options);
+  assert.equal(autoSnap.activeWindowId, 'win-new');
+  assert.equal(autoSnap.runs[0].runId, 'fresh-starting');
+  assert.equal(autoSnap.runs[0].status, 'running');
+
+  // Viewing win-old (which has no live running task) should surface otherRunningRun pointing to win-new.
+  const oldWinSnap = await getMonitorSnapshot('codex', { ...options, windowId: 'win-old' });
+  assert.equal(oldWinSnap.runs[0].runId, 'stale-zero-pid');
+  assert.equal(oldWinSnap.runs[0].status, 'aborted');
+  assert.deepEqual(oldWinSnap.otherRunningRun, {
+    target: 'codex',
+    runId: 'fresh-starting',
+    windowId: 'win-new',
+    windowTitle: '新派发窗口',
+    mode: 'work',
+    workdir: root,
+    startedAt: now - 1000,
+  });
+
+  // 2. Live running task WITHOUT agyConversationId or finished log output gets attributed via transcript run_command.
+  addConversation('win-cmd', { title: '无环境变量窗口', active: false, modified: STARTED_AT + 10 });
+  const cmdDir = join(root, 'cmd-proj');
+  mkdirSync(cmdDir);
+  writeTranscript(antigravityDir, 'win-cmd', {
+    type: 'PLANNER_RESPONSE',
+    created_at: new Date(now - 500).toISOString(),
+    tool_calls: [
+      { name: 'run_command', args: { CommandLine: `ask-codex --review "${cmdDir}" "验收"` } },
+    ],
+  });
+  writeRun(baseDir, 'live-cmd-run', {
+    mode: 'review',
+    workdir: cmdDir,
+    status: 'running',
+    pid: process.pid,
+    startedAt: now - 200,
+  });
+  const cmdSnap = await getMonitorSnapshot('codex', { ...options, windowId: 'win-cmd' });
+  assert.deepEqual(cmdSnap.runs.map((r) => r.runId), ['live-cmd-run']);
+  assert.equal(cmdSnap.runs[0].status, 'running');
+  assert.equal(cmdSnap.otherRunningRun, undefined);
+
+  // 3. parseRun cache refreshes when .events.jsonl appends new events.
+  const eventsPath = join(baseDir, 'runs', 'live-cmd-run.events.jsonl');
+  writeFileSync(eventsPath, JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'first' } }) + '\n');
+  const firstDetail = await getMonitorSnapshot('codex', { ...options, windowId: 'win-cmd', runId: 'live-cmd-run' });
+  assert.equal(firstDetail.detail.finalText, 'first');
+  writeFileSync(
+    eventsPath,
+    JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'first' } }) + '\n' +
+    JSON.stringify({ type: 'item.completed', item: { id: 'i2', type: 'agent_message', text: 'second' } }) + '\n',
+  );
+  const secondDetail = await getMonitorSnapshot('codex', { ...options, windowId: 'win-cmd', runId: 'live-cmd-run' });
+  assert.equal(secondDetail.detail.finalText, 'second');
+
+  // 4. fitPayloadUnderLimit drops otherRunningRun under tight byte cap.
+  const tightPayload = fitPayloadUnderLimit({
+    ...oldWinSnap,
+    windows: [{ conversationId: 'win-old', title: '旧', isActive: false, lastModifiedMs: 1, runCount: 1 }],
+  }, 260);
+  assert.equal(tightPayload.otherRunningRun, undefined);
+});
+
+test('concurrent live command attribution distinguishes review prompts even when the other call is closer', async (t) => {
+  const options = fixture(t);
+  const { root, baseDir, antigravityDir } = options;
+  const addConversation = createConversationDb(t, antigravityDir);
+  addConversation('win-a', { title: '窗口A', active: false, modified: STARTED_AT + 10 });
+  addConversation('win-b', { title: '窗口B', active: false, modified: STARTED_AT + 20 });
+  const sharedDir = join(root, 'shared-proj');
+  mkdirSync(sharedDir);
+  const now = Date.now();
+
+  writeTranscript(antigravityDir, 'win-a', {
+    type: 'PLANNER_RESPONSE',
+    created_at: new Date(now - 5000).toISOString(),
+    tool_calls: [{ name: 'run_command', args: { CommandLine: `ask-codex --review "${sharedDir}" "任务A验收"` } }],
+  });
+  writeTranscript(antigravityDir, 'win-b', {
+    type: 'PLANNER_RESPONSE',
+    created_at: new Date(now - 1000).toISOString(),
+    tool_calls: [{ name: 'run_command', args: { CommandLine: `ask-codex --review "${sharedDir}" "任务B验收"` } }],
+  });
+  writeRun(baseDir, 'run-a', {
+    mode: 'review', workdir: sharedDir, prompt: '任务A验收\n\n你是终审...',
+    status: 'running', pid: process.pid, startedAt: now - 900,
+  });
+  writeRun(baseDir, 'run-b', {
+    mode: 'review', workdir: sharedDir, prompt: '任务B验收\n\n你是终审...',
+    status: 'running', pid: process.pid, startedAt: now - 800,
+  });
+  const snapA = await getMonitorSnapshot('codex', { ...options, windowId: 'win-a' });
+  const snapB = await getMonitorSnapshot('codex', { ...options, windowId: 'win-b' });
+  assert.deepEqual(snapA.runs.map((r) => r.runId), ['run-a']);
+  assert.deepEqual(snapB.runs.map((r) => r.runId), ['run-b']);
+});
+
+test('live command attribution rejects arbitrary review prompt prefixes', async (t) => {
+  const options = fixture(t);
+  const { root, baseDir, antigravityDir } = options;
+  const now = Date.now();
+  writeTranscript(antigravityDir, 'win-p1', {
+    type: 'PLANNER_RESPONSE',
+    created_at: new Date(now - 500).toISOString(),
+    tool_calls: [{ name: 'run_command', args: { CommandLine: `ask-codex --review "${root}" "检查"` } }],
+  });
+  writeRun(baseDir, 'run-prefix-other', {
+    mode: 'review', workdir: root, prompt: '检查订单\n\n你是终审, 只看不改。',
+    status: 'running', pid: process.pid, startedAt: now - 400,
+  });
+  const snap = await getMonitorSnapshot('codex', { ...options, windowId: 'win-p1' });
+  assert.deepEqual(snap.runs, []);
+});
+
+const samePrompt = '运行测试';
+const plainCall = (dir) => `ask-codex "${dir}" "${samePrompt}"`;
+const pathPromptCall = (dir) => `ask-codex "${dir}" "${dir}/a.ts 修正空值处理"`;
+
+for (const {
+  name, target = 'codex', mode = 'work', prompt, first = plainCall, second, redirected = false,
+} of [
+  {
+    name: 'bare review commands', mode: 'review',
+    first: (dir) => `ask-codex --review "${dir}"`,
+    second: (dir) => `ask-codex --review "${dir}"`,
+  },
+  { name: 'identical prompts', prompt: samePrompt, second: plainCall },
+  {
+    name: 'trailing redirect', prompt: samePrompt, redirected: true,
+    second: (dir) => `${plainCall(dir)} >/dev/null`,
+  },
+  {
+    name: 'leading redirect', prompt: samePrompt, redirected: true,
+    second: (dir) => `>/dev/null ${plainCall(dir)}`,
+  },
+  {
+    name: 'here-string', prompt: samePrompt, redirected: true,
+    second: (dir) => `${plainCall(dir)} <<< "input"`,
+  },
+  {
+    name: 'heredoc', prompt: samePrompt, redirected: true,
+    second: (dir) => `${plainCall(dir)} <<EOF\nask-codex "${dir}" "body text"\nEOF`,
+  },
+  {
+    name: 'DSH combined output redirect', target: 'dsh', prompt: samePrompt, redirected: true,
+    first: (dir) => `ask-dsh "${dir}" "运行测试"`,
+    second: (dir) => `ask-dsh "${dir}" "运行测试" &>>log`,
+  },
+  {
+    name: 'WorkBuddy leading file descriptor redirect', target: 'workbuddy', prompt: samePrompt, redirected: true,
+    first: (dir) => `ask-workbuddy "${dir}" "运行测试"`,
+    second: (dir) => `2>&1 ask-workbuddy "${dir}" "运行测试"`,
+  },
+  {
+    name: 'shell variable workdir', prompt: samePrompt,
+    second: () => 'ask-codex "/$REPO_DIR" "运行测试"',
+  },
+  {
+    name: 'shell variable prompt', prompt: samePrompt,
+    second: (dir) => `ask-codex "${dir}" "$TASK"`,
+  },
+  {
+    name: 'discarded path prompt and shell expansion', prompt: '修复 b.ts', first: pathPromptCall,
+    second: (dir) => `file=b.ts; ask-codex "${dir}" "修复 $file"`,
+  },
+  {
+    name: 'discarded path prompt and redirect', prompt: '修复 b.ts', first: pathPromptCall, redirected: true,
+    second: (dir) => `ask-codex "${dir}" "修复 b.ts" >/dev/null`,
+  },
+  {
+    name: 'shell variable workdir without metadata prompt', first: pathPromptCall,
+    second: () => 'ask-codex "/$REPO_DIR" "修复 v2"',
+  },
+]) {
+  test(`concurrent live command attribution stays ambiguous for ${name}`, async (t) => {
+    const options = fixture(t);
+    const { root, baseDir, antigravityDir } = options;
+    const addConversation = createConversationDb(t, antigravityDir);
+    const now = Date.now();
+    for (const [id, command, offset] of [['win-a', first, 500], ['win-b', second, 450]]) {
+      addConversation(id);
+      writeTranscript(antigravityDir, id, {
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - offset).toISOString(),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: command(root) } }],
+      });
+    }
+    const runIds = ['run-a', 'run-b'];
+    for (const [index, runId] of runIds.entries()) {
+      writeRun(baseDir, runId, {
+        target, mode, workdir: root, prompt,
+        status: 'running', pid: process.pid, startedAt: now - 420 + index * 20,
+      });
+    }
+    for (const windowId of ['win-a', 'win-b']) {
+      const snapshot = await getMonitorSnapshot(target, { ...options, windowId });
+      assert.deepEqual(snapshot.runs, [], windowId);
+    }
+    const all = await getMonitorSnapshot(target, { ...options, windowId: ALL_WINDOWS_ID });
+    assert.deepEqual(all.runs.map((run) => run.runId).sort(), runIds);
+    if (redirected) {
+      assert.equal(recoverPromptFromTranscript('win-b', target, mode, now, antigravityDir), undefined);
+    }
+  });
+}
+
+test('DSH inline YAML supportedEfforts arrays ([], [ ], [low, high]) are parsed accurately', (t) => {
+  const { root, baseDir } = fixture(t);
+  const dshHome = join(root, 'dsh-empty-arr');
+  const patchDir = join(dshHome, 'profiles', 'desktop');
+  mkdirSync(patchDir, { recursive: true });
+  writeFileSync(join(patchDir, 'cordis.patch.yml'), [
+    '- id: dsh-connect-workbuddy',
+    '  config:',
+    '    regions:',
+    '      cn:',
+    '        enabled: true',
+    '        lastCatalog:',
+    '          - id: no-think-model',
+    '            name: No Think',
+    '            reasoning:',
+    '              supportedEfforts: []',
+    '          - id: spaced-empty-model',
+    '            name: Spaced Empty',
+    '            reasoning:',
+    '              supportedEfforts: [ ]',
+    '          - id: inline-list-model',
+    '            name: Inline List',
+    '            reasoning:',
+    '              supportedEfforts: [low, high]',
+  ].join('\n') + '\n');
+  const suggestions = discoverSuggestions('dsh', baseDir, dshHome);
+  const wb = suggestions.providerCatalog.find((p) => p.id === 'workbuddy');
+  assert.deepEqual(wb?.models.find((m) => m.id === 'no-think-model'), {
+    id: 'no-think-model',
+    name: 'No Think',
+    supportedEfforts: [],
+  });
+  assert.deepEqual(wb?.models.find((m) => m.id === 'spaced-empty-model'), {
+    id: 'spaced-empty-model',
+    name: 'Spaced Empty',
+    supportedEfforts: [],
+  });
+  assert.deepEqual(wb?.models.find((m) => m.id === 'inline-list-model'), {
+    id: 'inline-list-model',
+    name: 'Inline List',
+    supportedEfforts: ['low', 'high'],
+  });
+});
+
+test('default window ranking prefers recently viewed + latest user input over background-churning agent', async (t) => {
+  const options = fixture(t);
+  const { antigravityDir } = options;
+  const dbPath = join(antigravityDir, 'conversation_summaries.db');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE conversation_summaries (
+    conversation_id text PRIMARY KEY,
+    title text NOT NULL DEFAULT '',
+    last_modified_time datetime NOT NULL,
+    parent_conversation_id text NOT NULL DEFAULT '',
+    nesting_depth integer NOT NULL DEFAULT 0,
+    not_fully_idle numeric NOT NULL DEFAULT 0,
+    last_user_input_time datetime NOT NULL DEFAULT ''
+  )`);
+  const ins = db.prepare(
+    'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)',
+  );
+  ins.run('win-current', '当前对话', '2026-12-14 18:24:11+00:00', '', 0, 1, '2026-12-14 18:23:43+00:00');
+  ins.run('win-bg', '后台跑活对话', '2026-12-14 18:24:12+00:00', '', 0, 1, '2026-12-14 18:09:04+00:00');
+  ins.run('win-closed', '已切走对话', '2026-12-14 18:15:13+00:00', '', 0, 0, '2026-12-14 18:10:11+00:00');
+  db.close();
+
+  const annDir = join(antigravityDir, 'annotations');
+  mkdirSync(annDir, { recursive: true });
+  writeFileSync(join(annDir, 'win-current.pbtxt'), 'title:"当前对话"  last_user_view_time:{seconds:1797272698  nanos:479000000}\n');
+  writeFileSync(join(annDir, 'win-bg.pbtxt'), 'title:"后台跑活对话"  last_user_view_time:{seconds:1797272698  nanos:479000000}\n');
+  writeFileSync(join(annDir, 'win-closed.pbtxt'), 'title:"已切走对话"  last_user_view_time:{seconds:1797272534  nanos:912000000}\n');
+
+  const snap = await getMonitorSnapshot('codex', options);
+  assert.equal(snap.activeWindowId, 'win-current');
+  assert.deepEqual(snap.windows.map((w) => w.conversationId), ['win-current', 'win-bg', 'win-closed']);
+});
+
+test('getMonitorSnapshot("all") aggregates engines, counts windows, disambiguates runId and finds cross-engine otherRunningRun', async (t) => {
+  const { root, antigravityDir } = fixture(t);
+  assert.deepEqual(MONITOR_TARGETS, ['codex', 'dsh', 'workbuddy']);
+  const baseDirs = {
+    codex: join(root, 'codex-base'),
+    dsh: join(root, 'dsh-base'),
+    workbuddy: join(root, 'workbuddy-base'),
+  };
+  for (const dir of Object.values(baseDirs)) mkdirSync(join(dir, 'runs'), { recursive: true });
+  const addConversation = createConversationDb(t, antigravityDir);
+  addConversation('win-mix', { title: '混合窗口', active: true, modified: STARTED_AT + 3000 });
+  addConversation('win-old', { title: '旧窗口', modified: STARTED_AT + 500 });
+  addConversation('win-live', { title: '运行窗口', modified: STARTED_AT - 1000 });
+
+  writeRun(baseDirs.codex, 'codex-mix', {
+    target: 'codex', agyConversationId: 'win-mix', startedAt: STARTED_AT + 1000, model: 'codex/mix',
+  });
+  writeRun(baseDirs.dsh, 'dsh-mix', {
+    target: 'dsh', agyConversationId: 'win-mix', startedAt: STARTED_AT + 2000, model: 'dsh/mix',
+  });
+  writeRun(baseDirs.workbuddy, 'wb-mix', {
+    target: 'workbuddy', agyConversationId: 'win-mix', startedAt: STARTED_AT + 3000, model: 'wb/mix',
+  });
+  writeRun(baseDirs.dsh, 'dup', {
+    target: 'dsh', agyConversationId: 'win-mix', startedAt: STARTED_AT + 2500, model: 'dsh/dup',
+  });
+  writeRun(baseDirs.codex, 'dup', {
+    target: 'codex', agyConversationId: 'win-old', startedAt: STARTED_AT + 500, model: 'codex/dup',
+  });
+  const liveStartedAt = STARTED_AT - 1000;
+  writeRun(baseDirs.workbuddy, 'wb-live', {
+    target: 'workbuddy', agyConversationId: 'win-live', status: 'running', pid: process.pid,
+    mode: 'review', workdir: join(root, 'wb-work'), startedAt: liveStartedAt, model: 'wb/live',
+  });
+  writeRun(baseDirs.codex, 'codex-external', {
+    target: 'codex', status: 'running', pid: process.pid, startedAt: STARTED_AT - 500, model: 'codex/ext',
+  });
+
+  const allWindows = await getMonitorSnapshot('all', {
+    baseDirs, antigravityDir, windowId: ALL_WINDOWS_ID, includeDetail: false,
+  });
+  assert.equal(allWindows.target, 'all');
+  assert.equal(allWindows.activeWindowId, ALL_WINDOWS_ID);
+  assert.equal('detail' in allWindows, false);
+  // Running tasks sort first in __all__, then pure time descending.
+  assert.deepEqual(
+    allWindows.runs.map((run) => `${run.target}:${run.runId}`),
+    ['codex:codex-external', 'workbuddy:wb-live', 'workbuddy:wb-mix', 'dsh:dup', 'dsh:dsh-mix', 'codex:codex-mix', 'codex:dup'],
+  );
+  assert.equal(allWindows.windows.find((w) => w.conversationId === 'win-mix').runCount, 4);
+  assert.equal(allWindows.windows.find((w) => w.conversationId === 'win-old').runCount, 1);
+  assert.equal(allWindows.windows.find((w) => w.conversationId === 'win-live').runCount, 1);
+
+  const mixed = await getMonitorSnapshot('all', { baseDirs, antigravityDir, windowId: 'win-mix' });
+  assert.equal(mixed.activeWindowId, 'win-mix');
+  assert.deepEqual(
+    mixed.runs.map((run) => `${run.target}:${run.runId}`),
+    ['workbuddy:wb-mix', 'dsh:dup', 'dsh:dsh-mix', 'codex:codex-mix'],
+  );
+  assert.equal(mixed.detail.summary.target, 'workbuddy');
+  assert.deepEqual(mixed.otherRunningRun, {
+    target: 'workbuddy',
+    runId: 'wb-live',
+    windowId: 'win-live',
+    windowTitle: '运行窗口',
+    mode: 'review',
+    workdir: join(root, 'wb-work'),
+    startedAt: liveStartedAt,
+  });
+
+  const dshDetail = await getMonitorSnapshot('all', {
+    baseDirs, antigravityDir, windowId: 'win-mix', runId: 'dup', runTarget: 'dsh',
+  });
+  assert.equal(dshDetail.detail.summary.runId, 'dup');
+  assert.equal(dshDetail.detail.summary.target, 'dsh');
+  assert.equal(dshDetail.detail.summary.model, 'dsh/dup');
+
+  const codexByRun = await getMonitorSnapshot('all', {
+    baseDirs, antigravityDir, runId: 'dup', runTarget: 'codex', preferRunWindow: true,
+  });
+  assert.equal(codexByRun.activeWindowId, 'win-old');
+  assert.equal(codexByRun.detail.summary.target, 'codex');
+  assert.equal(codexByRun.detail.summary.model, 'codex/dup');
+
+  const dshByRun = await getMonitorSnapshot('all', {
+    baseDirs, antigravityDir, runId: 'dup', runTarget: 'dsh', preferRunWindow: true,
+  });
+  assert.equal(dshByRun.activeWindowId, 'win-mix');
+  assert.equal(dshByRun.detail.summary.target, 'dsh');
+
+  const mismatched = await getMonitorSnapshot('all', {
+    baseDirs, antigravityDir, windowId: 'win-mix', runId: 'dup', runTarget: 'codex',
+  });
+  assert.equal(mismatched.detail, null);
+
+  const tinyPaged = await getMonitorSnapshot('all', {
+    baseDirs, antigravityDir, windowId: ALL_WINDOWS_ID, runId: 'dup', runTarget: 'dsh', limit: 1,
+  });
+  assert.equal(tinyPaged.runs.length, 1);
+  assert.equal(tinyPaged.runs[0].target, 'dsh');
+  assert.equal(tinyPaged.runs[0].runId, 'dup');
+  assert.equal(tinyPaged.detail.summary.target, 'dsh');
+});
+
+test('config-store all-config validates and prechecks atomically before saving or resetting all targets', (t) => {
+  const { root } = fixture(t);
+  const baseDirs = {
+    codex: join(root, 'all-codex'),
+    dsh: join(root, 'all-dsh'),
+    workbuddy: join(root, 'all-workbuddy'),
+  };
+  const clientHomeDirs = {
+    codex: join(root, 'client-codex'),
+    dsh: join(root, 'client-dsh'),
+    workbuddy: join(root, 'client-workbuddy'),
+  };
+  const initial = getAllConfigPayload(baseDirs, clientHomeDirs);
+  assert.equal(initial.target, 'all');
+  assert.deepEqual(Object.keys(initial.configs), ['codex', 'dsh', 'workbuddy']);
+  for (const target of MONITOR_TARGETS) {
+    assert.equal(initial.configs[target].target, target);
+    assert.equal(initial.configs[target].configPath, join(baseDirs[target], 'config.json'));
+    assert.deepEqual(initial.configs[target].config, defaultConfigs[target]);
+    assert.deepEqual(initial.configs[target].defaults, defaultConfigs[target]);
+  }
+  assert.deepEqual(resetAllConfig(baseDirs, clientHomeDirs), initial);
+  for (const target of MONITOR_TARGETS) {
+    assert.throws(() => lstatSync(baseDirs[target]), { code: 'ENOENT' });
+  }
+
+  const input = {
+    codex: { workModel: '  codex/work  ', reviewModel: '\tcodex/review\n', effort: 'xhigh' },
+    dsh: { workModel: ' dsh/work ', reviewModel: 'dsh/review', provider: 'workbuddy', effort: 'low' },
+    workbuddy: { workModel: 'wb/work', reviewModel: 'wb/review', effort: 'max' },
+  };
+  const expected = {
+    codex: { workModel: 'codex/work', reviewModel: 'codex/review', effort: 'xhigh' },
+    dsh: {
+      workModel: 'dsh/work',
+      reviewModel: 'dsh/review',
+      provider: 'workbuddy',
+      workProvider: 'workbuddy',
+      reviewProvider: 'workbuddy',
+      effort: 'low',
+      workEffort: 'low',
+      reviewEffort: 'low',
+    },
+    workbuddy: { workModel: 'wb/work', reviewModel: 'wb/review', effort: 'max' },
+  };
+
+  assert.throws(
+    () => saveAllConfig({ ...input, codex: { ...input.codex, workModel: 'bad;model' } }, baseDirs, clientHomeDirs),
+    /^Error: Codex 配置无效：.*工作模型/,
+  );
+  assert.throws(
+    () => saveAllConfig({ ...input, dsh: { ...input.dsh, effort: 'ultra' } }, baseDirs, clientHomeDirs),
+    /^Error: DSH 配置无效：.*思考强度/,
+  );
+  assert.throws(
+    () => saveAllConfig({ ...input, workbuddy: { ...input.workbuddy, effort: 'ultra' } }, baseDirs, clientHomeDirs),
+    /^Error: WorkBuddy 配置无效：.*推理强度/,
+  );
+  for (const target of MONITOR_TARGETS) {
+    assert.throws(() => lstatSync(baseDirs[target]), { code: 'ENOENT' });
+  }
+
+  const outside = join(root, 'outside');
+  const outsideConfig = join(outside, 'config.json');
+  const outsideRaw = '{"keep":true}\n';
+  mkdirSync(outside);
+  writeFileSync(outsideConfig, outsideRaw);
+  mkdirSync(baseDirs.workbuddy);
+  symlinkSync(outsideConfig, join(baseDirs.workbuddy, 'config.json'));
+  assert.throws(
+    () => saveAllConfig(input, baseDirs, clientHomeDirs),
+    /^Error: WorkBuddy 配置无效：.*符号链接/,
+  );
+  assert.throws(() => lstatSync(baseDirs.codex), { code: 'ENOENT' });
+  assert.throws(() => lstatSync(baseDirs.dsh), { code: 'ENOENT' });
+  assert.ok(lstatSync(join(baseDirs.workbuddy, 'config.json')).isSymbolicLink());
+  assert.equal(readFileSync(outsideConfig, 'utf8'), outsideRaw);
+  rmSync(baseDirs.workbuddy, { recursive: true, force: true });
+
+  mkdirSync(clientHomeDirs.dsh, { recursive: true });
+  assert.throws(
+    () => saveAllConfig(input, { ...baseDirs, dsh: clientHomeDirs.dsh }, clientHomeDirs),
+    /^Error: DSH 配置无效：.*受保护/,
+  );
+  assert.throws(() => lstatSync(baseDirs.codex), { code: 'ENOENT' });
+  assert.throws(() => lstatSync(baseDirs.dsh), { code: 'ENOENT' });
+
+  mkdirSync(join(baseDirs.workbuddy, 'config.json'), { recursive: true });
+  assert.throws(
+    () => saveAllConfig(input, baseDirs, clientHomeDirs),
+    /^Error: WorkBuddy 配置无效：.*普通文件/,
+  );
+  assert.throws(() => lstatSync(baseDirs.codex), { code: 'ENOENT' });
+  assert.throws(() => lstatSync(baseDirs.dsh), { code: 'ENOENT' });
+  rmSync(baseDirs.workbuddy, { recursive: true, force: true });
+
+  const saved = saveAllConfig(input, baseDirs, clientHomeDirs);
+  assert.equal(saved.target, 'all');
+  assert.deepEqual(Object.keys(saved.configs), ['codex', 'dsh', 'workbuddy']);
+  for (const target of MONITOR_TARGETS) {
+    const configPath = join(baseDirs[target], 'config.json');
+    assert.equal(saved.configs[target].target, target);
+    assert.deepEqual(saved.configs[target].config, expected[target]);
+    assert.equal(readFileSync(configPath, 'utf8'), JSON.stringify(expected[target], null, 2) + '\n');
+    assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    assert.equal(statSync(baseDirs[target]).mode & 0o777, 0o700);
+    assert.deepEqual(readdirSync(baseDirs[target]), ['config.json']);
+  }
+  assert.deepEqual(getAllConfigPayload(baseDirs, clientHomeDirs), saved);
+
+  mkdirSync(clientHomeDirs.codex, { recursive: true });
+  assert.throws(
+    () => resetAllConfig({ ...baseDirs, codex: clientHomeDirs.codex }, clientHomeDirs),
+    /^Error: Codex 配置无效：.*受保护/,
+  );
+  for (const target of MONITOR_TARGETS) {
+    assert.ok(existsSync(join(baseDirs[target], 'config.json')));
+  }
+
+  rmSync(join(baseDirs.dsh, 'config.json'));
+  symlinkSync(outsideConfig, join(baseDirs.dsh, 'config.json'));
+  assert.throws(
+    () => resetAllConfig(baseDirs, clientHomeDirs),
+    /^Error: DSH 配置无效：.*符号链接/,
+  );
+  assert.ok(existsSync(join(baseDirs.codex, 'config.json')));
+  assert.ok(existsSync(join(baseDirs.workbuddy, 'config.json')));
+  assert.ok(lstatSync(join(baseDirs.dsh, 'config.json')).isSymbolicLink());
+  assert.equal(readFileSync(outsideConfig, 'utf8'), outsideRaw);
+  rmSync(join(baseDirs.dsh, 'config.json'));
+
+  assert.deepEqual(resetAllConfig(baseDirs, clientHomeDirs), initial);
+  for (const target of MONITOR_TARGETS) {
+    assert.throws(() => lstatSync(join(baseDirs[target], 'config.json')), { code: 'ENOENT' });
+  }
+});
+
+test('fitPayloadUnderLimit keeps target "all" and otherRunningRun.target intact and drops optional extras safely', () => {
+  const payload = {
+    target: 'all',
+    runs: [],
+    windows: [{ conversationId: 'win', title: '旧', isActive: false, lastModifiedMs: 1, runCount: 1 }],
+    activeWindowId: 'win',
+    otherRunningRun: {
+      target: 'workbuddy',
+      runId: 'live',
+      windowId: 'win2',
+      windowTitle: '运行窗口',
+      mode: 'review',
+      workdir: '/tmp/work',
+      startedAt: 1,
+    },
+  };
+  const kept = fitPayloadUnderLimit(payload, 1000);
+  assert.equal(kept.target, 'all');
+  assert.equal(kept.otherRunningRun.target, 'workbuddy');
+  const tight = fitPayloadUnderLimit(payload, 260);
+  assert.equal(tight.target, 'all');
+  assert.equal(tight.otherRunningRun, undefined);
+});
+
+test('MCP stdio target=all exposes and runs all seven suite tools end to end', async (t) => {
+  const { root, antigravityDir } = fixture(t);
+  const baseDirs = {
+    codex: join(root, 'suite-codex'),
+    dsh: join(root, 'suite-dsh'),
+    workbuddy: join(root, 'suite-workbuddy'),
+  };
+  const clientHomeDirs = {
+    codex: join(root, 'suite-client-codex'),
+    dsh: join(root, 'suite-client-dsh'),
+    workbuddy: join(root, 'suite-client-workbuddy'),
+  };
+  for (const dir of Object.values(baseDirs)) mkdirSync(join(dir, 'runs'), { recursive: true });
+  for (const dir of Object.values(clientHomeDirs)) mkdirSync(dir, { recursive: true });
+  const addConversation = createConversationDb(t, antigravityDir);
+  addConversation('win-all', { title: '混合窗口', active: true, modified: STARTED_AT + 3000 });
+  addConversation('win-other', { title: '其他窗口', modified: STARTED_AT + 500 });
+  writeRun(baseDirs.codex, 'dup', {
+    target: 'codex', agyConversationId: 'win-other', startedAt: STARTED_AT + 1000, model: 'codex/model',
+  });
+  writeRun(baseDirs.dsh, 'dup', {
+    target: 'dsh', agyConversationId: 'win-all', startedAt: STARTED_AT + 2000, model: 'dsh/model',
+  });
+  writeRun(baseDirs.workbuddy, 'wb-run', {
+    target: 'workbuddy', agyConversationId: 'win-all', startedAt: STARTED_AT + 1500, model: 'wb/model',
+  });
+  writeRun(baseDirs.workbuddy, 'wb-abort-target', {
+    target: 'workbuddy', agyConversationId: 'win-other', status: 'completed', pid: 999999,
+    startedAt: STARTED_AT + 1600, model: 'wb/model',
+  });
+
+  const serverPath = join(root, 'mcp-server.mjs');
+  const htmlPath = join(root, 'monitor.html');
+  writeFileSync(htmlPath, '<!doctype html><html><head><title>Ask 监控</title></head><body>suite monitor</body></html>');
+  await build({
+    entryPoints: ['src/mcp-server.ts'], outfile: serverPath, bundle: true, platform: 'node', format: 'esm',
+    banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
+  });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--target', 'all'],
+    env: {
+      AGY_DATA_DIR: antigravityDir,
+      ASK_CODEX_HOME: baseDirs.codex,
+      ASK_DSH_HOME: baseDirs.dsh,
+      ASK_WORKBUDDY_HOME: baseDirs.workbuddy,
+      ASK_MONITOR_HTML: htmlPath,
+      CODEX_HOME: clientHomeDirs.codex,
+      DSH_HOME: clientHomeDirs.dsh,
+      CODEBUDDY_HOME: clientHomeDirs.workbuddy,
+    },
+  });
+  const client = new Client({ name: 'suite-test-client', version: '1.0.0' });
+  await client.connect(transport);
+  try {
+    assert.deepEqual(getTargetConfig('all'), {
+      target: 'all',
+      title: 'Ask 监控',
+      serverName: 'ask-suite-monitor',
+      resourceUri: 'ui://ask-suite/monitor.html',
+      openToolName: 'open_ask_monitor',
+      listToolName: 'ask_list_runs',
+      detailToolName: 'ask_get_run_detail',
+      abortToolName: 'ask_abort_run',
+      getConfigToolName: 'ask_get_config',
+      saveConfigToolName: 'ask_save_config',
+      resetConfigToolName: 'ask_reset_config',
+    });
+
+    const toolsRes = await client.listTools();
+    const toolNames = toolsRes.tools.map((tool) => tool.name).sort();
+    assert.deepEqual(toolNames, [
+      'ask_abort_run',
+      'ask_get_config',
+      'ask_get_run_detail',
+      'ask_list_runs',
+      'ask_reset_config',
+      'ask_save_config',
+      'open_ask_monitor',
+    ]);
+    const openTool = toolsRes.tools.find((tool) => tool.name === 'open_ask_monitor');
+    assert.equal(openTool._meta?.ui?.resourceUri, 'ui://ask-suite/monitor.html');
+    for (const name of [
+      'ask_list_runs', 'ask_get_run_detail', 'ask_abort_run',
+      'ask_get_config', 'ask_save_config', 'ask_reset_config',
+    ]) {
+      const tool = toolsRes.tools.find((entry) => entry.name === name);
+      assert.deepEqual(tool?._meta?.ui?.visibility, ['app'], name);
+    }
+
+    const resList = await client.listResources();
+    assert.ok(resList.resources.some((resource) => resource.uri === 'ui://ask-suite/monitor.html'));
+    const htmlRes = await client.readResource({ uri: 'ui://ask-suite/monitor.html' });
+    assert.equal(htmlRes.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.ok(htmlRes.contents[0].text.includes('Ask 监控'));
+
+    const call = async (name, args = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      assert.equal(result.isError ?? false, false, JSON.stringify(result.content));
+      return result.structuredContent;
+    };
+
+    const opened = await call('open_ask_monitor', { conversationId: 'win-all' });
+    assert.equal(opened.target, 'all');
+    assert.equal(opened.activeWindowId, 'win-all');
+    assert.deepEqual(opened.runs.map((run) => `${run.target}:${run.runId}`), ['dsh:dup', 'workbuddy:wb-run']);
+    assert.equal(opened.windows.find((w) => w.conversationId === 'win-all').runCount, 2);
+    assert.equal(opened.windows.find((w) => w.conversationId === 'win-other').runCount, 2);
+
+    const openedByTarget = await call('open_ask_monitor', { runId: 'dup', target: 'codex' });
+    assert.equal(openedByTarget.activeWindowId, 'win-other');
+    assert.equal(openedByTarget.detail.summary.target, 'codex');
+    const openedByDsh = await call('open_ask_monitor', { runId: 'dup', target: 'dsh' });
+    assert.equal(openedByDsh.activeWindowId, 'win-all');
+    assert.equal(openedByDsh.detail.summary.target, 'dsh');
+
+    const listed = await call('ask_list_runs', { limit: 10, windowId: ALL_WINDOWS_ID });
+    assert.equal(listed.target, 'all');
+    assert.equal(listed.activeWindowId, ALL_WINDOWS_ID);
+    assert.equal('detail' in listed, false);
+    assert.deepEqual(listed.runs.map((run) => `${run.target}:${run.runId}`), [
+      'dsh:dup',
+      'workbuddy:wb-abort-target',
+      'workbuddy:wb-run',
+      'codex:dup',
+    ]);
+
+    const codexDetail = await call('ask_get_run_detail', {
+      runId: 'dup', target: 'codex', windowId: ALL_WINDOWS_ID,
+    });
+    assert.equal(codexDetail.target, 'all');
+    assert.equal(codexDetail.detail.summary.target, 'codex');
+    assert.equal(codexDetail.detail.summary.runId, 'dup');
+    const dshDetail = await call('ask_get_run_detail', {
+      runId: 'dup', target: 'dsh', windowId: ALL_WINDOWS_ID,
+    });
+    assert.equal(dshDetail.detail.summary.target, 'dsh');
+    assert.equal(dshDetail.detail.summary.runId, 'dup');
+
+    const abortFound = await client.callTool({
+      name: 'ask_abort_run', arguments: { runId: 'wb-abort-target', target: 'workbuddy' },
+    });
+    assert.equal(abortFound.isError, true);
+    assert.match(abortFound.content[0].text, /该任务已经结束/);
+    assert.equal(abortFound.structuredContent.ok, false);
+    const abortWrongEngine = await client.callTool({
+      name: 'ask_abort_run', arguments: { runId: 'wb-abort-target', target: 'codex' },
+    });
+    assert.equal(abortWrongEngine.isError, true);
+    assert.match(abortWrongEngine.content[0].text, /未找到对应任务记录/);
+    assert.equal(abortWrongEngine.structuredContent.ok, false);
+
+    const initialConfig = await call('ask_get_config');
+    assert.equal(initialConfig.target, 'all');
+    assert.deepEqual(Object.keys(initialConfig.configs), ['codex', 'dsh', 'workbuddy']);
+    for (const target of MONITOR_TARGETS) {
+      assert.equal(initialConfig.configs[target].target, target);
+      assert.equal(initialConfig.configs[target].configPath, join(baseDirs[target], 'config.json'));
+      assert.deepEqual(initialConfig.configs[target].config, defaultConfigs[target]);
+      assert.deepEqual(initialConfig.configs[target].defaults, defaultConfigs[target]);
+    }
+
+    const allInput = {
+      codex: { workModel: 'codex/work', reviewModel: 'codex/review', effort: 'low' },
+      dsh: {
+        workModel: 'dsh/work', reviewModel: 'dsh/review', provider: 'workbuddy',
+        workProvider: 'workbuddy', reviewProvider: 'deepseek-official', workEffort: 'low', reviewEffort: 'xhigh',
+      },
+      workbuddy: { workModel: 'wb/work', reviewModel: 'wb/review', effort: 'minimal' },
+    };
+    const expectedDsh = {
+      workModel: 'dsh/work',
+      reviewModel: 'dsh/review',
+      provider: 'workbuddy',
+      workProvider: 'workbuddy',
+      reviewProvider: 'deepseek-official',
+      effort: 'low',
+      workEffort: 'low',
+      reviewEffort: 'xhigh',
+    };
+    const saved = await call('ask_save_config', allInput);
+    assert.equal(saved.ok, true);
+    assert.equal(saved.target, 'all');
+    assert.deepEqual(saved.configs.codex.config, allInput.codex);
+    assert.deepEqual(saved.configs.dsh.config, expectedDsh);
+    assert.deepEqual(saved.configs.workbuddy.config, allInput.workbuddy);
+    assert.deepEqual(JSON.parse(readFileSync(join(baseDirs.codex, 'config.json'), 'utf8')), allInput.codex);
+    assert.deepEqual(JSON.parse(readFileSync(join(baseDirs.dsh, 'config.json'), 'utf8')), expectedDsh);
+    assert.deepEqual(JSON.parse(readFileSync(join(baseDirs.workbuddy, 'config.json'), 'utf8')), allInput.workbuddy);
+    const reread = await call('ask_get_config');
+    assert.deepEqual(reread.configs, saved.configs);
+
+    const invalidSave = await client.callTool({
+      name: 'ask_save_config',
+      arguments: { ...allInput, codex: { ...allInput.codex, workModel: 'bad;model' } },
+    });
+    assert.equal(invalidSave.isError, true);
+    assert.match(invalidSave.content[0].text, /Codex 配置无效：/);
+    assert.deepEqual(JSON.parse(readFileSync(join(baseDirs.codex, 'config.json'), 'utf8')), allInput.codex);
+    assert.deepEqual(JSON.parse(readFileSync(join(baseDirs.dsh, 'config.json'), 'utf8')), expectedDsh);
+
+    const reset = await call('ask_reset_config');
+    assert.equal(reset.ok, true);
+    assert.equal(reset.target, 'all');
+    for (const target of MONITOR_TARGETS) {
+      assert.deepEqual(reset.configs[target].config, defaultConfigs[target]);
+      assert.throws(() => lstatSync(join(baseDirs[target], 'config.json')), { code: 'ENOENT' });
+    }
+    assert.deepEqual(await call('ask_get_config'), initialConfig);
+  } finally {
+    await client.close();
+  }
+});
+
+test('saveAllConfig and resetAllConfig enforce atomicity, distinct dirs, and cross-engine clientHome protection', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'ask-mon-all-guard-'));
+  t.after(() => {
+    for (const dir of ['codex', 'dsh', 'workbuddy']) {
+      try { chmodSync(join(root, dir), 0o755); } catch {}
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const baseDirs = {
+    codex: join(root, 'codex'),
+    dsh: join(root, 'dsh'),
+    workbuddy: join(root, 'workbuddy'),
+  };
+  const clientHomeDirs = {
+    codex: join(root, 'native-codex'),
+    dsh: join(root, 'native-dsh'),
+    workbuddy: join(root, 'native-wb'),
+  };
+  for (const d of [...Object.values(baseDirs), ...Object.values(clientHomeDirs)]) {
+    mkdirSync(d, { recursive: true });
+  }
+
+  const initialInput = {
+    codex: { workModel: 'gpt-6.2-sol', reviewModel: 'gpt-6.2-astra', effort: 'medium' },
+    dsh: { workModel: 'deepseek-v4.1-flash', reviewModel: 'deepseek-v4-pro', workProvider: 'workbuddy', reviewProvider: 'workbuddy', workEffort: 'low', reviewEffort: 'high' },
+    workbuddy: { workModel: 'hy4flash-free', reviewModel: 'hy4std', effort: 'high' },
+  };
+  saveAllConfig(initialInput, baseDirs, clientHomeDirs);
+  const beforeCodex = readFileSync(join(baseDirs.codex, 'config.json'), 'utf8');
+  const beforeDsh = readFileSync(join(baseDirs.dsh, 'config.json'), 'utf8');
+  const beforeWb = readFileSync(join(baseDirs.workbuddy, 'config.json'), 'utf8');
+
+  const nextInput = {
+    codex: { workModel: 'gpt-6.2-sol-sale', reviewModel: 'gpt-6.2-astra-sale', effort: 'xhigh' },
+    dsh: { workModel: 'deepseek-flash', reviewModel: 'deepseek-v4-pro', workProvider: 'deepseek-official', reviewProvider: 'deepseek-official', workEffort: 'medium', reviewEffort: 'max' },
+    workbuddy: { workModel: 'glm-5.4', reviewModel: 'kimi-k3.1-pro', effort: 'max' },
+  };
+
+  // 1. Overlapping baseDirs rejected before touching any file
+  assert.throws(
+    () => saveAllConfig(nextInput, { codex: baseDirs.codex, dsh: baseDirs.codex, workbuddy: baseDirs.workbuddy }, clientHomeDirs),
+    /不能重合/,
+  );
+  assert.throws(
+    () => resetAllConfig({ codex: baseDirs.codex, dsh: baseDirs.codex, workbuddy: baseDirs.workbuddy }, clientHomeDirs),
+    /不能重合/,
+  );
+  assert.equal(readFileSync(join(baseDirs.codex, 'config.json'), 'utf8'), beforeCodex);
+
+  // 2. Cross-engine custom clientHomeDirs protection (dsh baseDir -> codex native dir)
+  const sentinelPath = join(clientHomeDirs.codex, 'config.json');
+  writeFileSync(sentinelPath, '{"sentinel":true}\n');
+  assert.throws(
+    () => saveAllConfig(nextInput, { codex: baseDirs.codex, dsh: clientHomeDirs.codex, workbuddy: baseDirs.workbuddy }, clientHomeDirs),
+    /DSH 配置无效：.*受保护/,
+  );
+  assert.throws(
+    () => resetAllConfig({ codex: baseDirs.codex, dsh: clientHomeDirs.codex, workbuddy: baseDirs.workbuddy }, clientHomeDirs),
+    /DSH 配置无效：.*受保护/,
+  );
+  assert.equal(readFileSync(sentinelPath, 'utf8'), '{"sentinel":true}\n');
+  assert.equal(readFileSync(join(baseDirs.codex, 'config.json'), 'utf8'), beforeCodex);
+
+  // 3. Read-only WorkBuddy directory keeps Codex & DSH untouched on both saveAllConfig and resetAllConfig
+  if (process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)) {
+    chmodSync(baseDirs.workbuddy, 0o555);
+    try {
+      assert.throws(() => saveAllConfig(nextInput, baseDirs, clientHomeDirs), /WorkBuddy 配置保存失败/);
+      assert.equal(readFileSync(join(baseDirs.codex, 'config.json'), 'utf8'), beforeCodex);
+      assert.equal(readFileSync(join(baseDirs.dsh, 'config.json'), 'utf8'), beforeDsh);
+      assert.equal(readFileSync(join(baseDirs.workbuddy, 'config.json'), 'utf8'), beforeWb);
+
+      assert.throws(() => resetAllConfig(baseDirs, clientHomeDirs), /WorkBuddy 配置删除失败/);
+      assert.equal(readFileSync(join(baseDirs.codex, 'config.json'), 'utf8'), beforeCodex);
+      assert.equal(readFileSync(join(baseDirs.dsh, 'config.json'), 'utf8'), beforeDsh);
+      assert.equal(readFileSync(join(baseDirs.workbuddy, 'config.json'), 'utf8'), beforeWb);
+    } finally {
+      chmodSync(baseDirs.workbuddy, 0o755);
+    }
+  }
+
+  // 4. Partial saveAllConfig updates ONLY the provided engine without overwriting concurrent edits
+  saveAllConfig({ workbuddy: nextInput.workbuddy }, baseDirs, clientHomeDirs);
+  assert.equal(readFileSync(join(baseDirs.codex, 'config.json'), 'utf8'), beforeCodex);
+  assert.equal(readFileSync(join(baseDirs.dsh, 'config.json'), 'utf8'), beforeDsh);
+  assert.deepEqual(JSON.parse(readFileSync(join(baseDirs.workbuddy, 'config.json'), 'utf8')), nextInput.workbuddy);
+
+  // 5. Dangling parent symlink aliasing on first dir creation is rejected before writing
+  const aliasRoot = join(root, 'alias-case');
+  mkdirSync(aliasRoot);
+  const newTarget = join(aliasRoot, 'new-parent');
+  const danglingLink = join(aliasRoot, 'link-parent');
+  symlinkSync(newTarget, danglingLink);
+  const aliasDirs = {
+    codex: join(newTarget, 'ask'),
+    dsh: join(danglingLink, 'ask'),
+    workbuddy: join(aliasRoot, 'wb'),
+  };
+  assert.throws(() => saveAllConfig(nextInput, aliasDirs, clientHomeDirs), /不能重合/);
+  assert.equal(existsSync(join(aliasDirs.codex, 'config.json')), false);
+});
+
+test('single shipped HTML injects runtime target for single-target MCP servers', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'ask-mon-runtime-html-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const serverOut = join(root, 'mcp-server.mjs');
+  const htmlPath = join(root, 'monitor.html');
+  await build({
+    entryPoints: ['src/mcp-server.ts'],
+    outfile: serverOut,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node20',
+  });
+  writeFileSync(htmlPath, '<!doctype html><html><head><title>Ask 监控</title></head><body><script>/*bundle*/</script></body></html>');
+
+  for (const singleTarget of ['codex', 'dsh', 'workbuddy']) {
+    const cfg = getTargetConfig(singleTarget);
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [serverOut, '--target', singleTarget],
+      env: {
+        ...process.env,
+        ASK_MONITOR_HTML: htmlPath,
+        ANTIGRAVITY_DIR: join(root, 'agy'),
+      },
+      stderr: 'pipe',
+    });
+    const client = new Client({ name: `runtime-${singleTarget}`, version: '1.0.0' });
+    await client.connect(transport);
+    try {
+      const htmlRes = await client.readResource({ uri: cfg.resourceUri });
+      const htmlText = htmlRes.contents[0].text;
+      assert.ok(htmlText.includes(`window.__ASK_MONITOR_RUNTIME__=${JSON.stringify({ target: singleTarget, title: cfg.title })};`));
+      assert.ok(htmlText.indexOf('window.__ASK_MONITOR_RUNTIME__') < htmlText.indexOf('/*bundle*/'));
+    } finally {
+      await client.close();
+    }
+  }
 });

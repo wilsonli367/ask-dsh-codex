@@ -17,6 +17,7 @@ import {
   openSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -230,10 +231,13 @@ function loadSessionMode(sid) {
 
 function loadSavedDshConfig() {
   const SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
+  const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
   let work = '';
   let review = '';
   let workProvider = '';
   let reviewProvider = '';
+  let workEffort = '';
+  let reviewEffort = '';
   try {
     const cfgPath = join(LOG_DIR, 'config.json');
     const st = lstatSync(cfgPath);
@@ -241,6 +245,10 @@ function loadSavedDshConfig() {
       const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
       if (raw && typeof raw === 'object') {
         const pick = (v) => (typeof v === 'string' && SAFE_RE.test(v.trim()) ? v.trim() : '');
+        const pickEffort = (v) => {
+          const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+          return EFFORTS.has(s) ? s : '';
+        };
         work = pick(raw.workModel);
         review = pick(raw.reviewModel);
         const legacyProv = pick(raw.provider);
@@ -248,15 +256,20 @@ function loadSavedDshConfig() {
         const hasReviewProv = Object.prototype.hasOwnProperty.call(raw, 'reviewProvider');
         workProvider = hasWorkProv ? pick(raw.workProvider) : legacyProv;
         reviewProvider = hasReviewProv ? pick(raw.reviewProvider) : legacyProv;
+        const legacyEffort = pickEffort(raw.effort);
+        const hasWorkEffort = Object.prototype.hasOwnProperty.call(raw, 'workEffort');
+        const hasReviewEffort = Object.prototype.hasOwnProperty.call(raw, 'reviewEffort');
+        workEffort = hasWorkEffort ? pickEffort(raw.workEffort) : legacyEffort;
+        reviewEffort = hasReviewEffort ? pickEffort(raw.reviewEffort) : legacyEffort;
       }
     }
   } catch {
     // Ignore invalid or missing config.json
   }
-  return { work, review, workProvider, reviewProvider };
+  return { work, review, workProvider, reviewProvider, workEffort, reviewEffort };
 }
 
-function buildRuntimePatch(basePatchPath, outPatchPath, modeDefaultModel = '', configProvider = '') {
+function buildRuntimePatch(basePatchPath, outPatchPath, modeDefaultModel = '', configProvider = '', configEffort = '') {
   const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
   const desktopPatchPath = join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml');
   const wbEntryPath = join(dshHome, 'profiles', 'desktop', 'node_modules', 'dsh-connect-workbuddy', 'lib', 'index.js');
@@ -331,10 +344,15 @@ function buildRuntimePatch(basePatchPath, outPatchPath, modeDefaultModel = '', c
   out.push('  config:');
   out.push('    provider: ' + JSON.stringify(finalProvider));
   out.push('    model: ' + JSON.stringify(finalModel));
+  const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+  const finalEffort = typeof configEffort === 'string' ? configEffort.trim().toLowerCase() : '';
+  if (EFFORTS.has(finalEffort)) {
+    out.push('    reasoningEffort: ' + JSON.stringify(finalEffort));
+  }
 
   writeFileSync(outPatchPath, out.join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
   safeChmod(outPatchPath, 0o600);
-  return { provider: finalProvider, model: finalModel };
+  return { provider: finalProvider, model: finalModel, effort: EFFORTS.has(finalEffort) ? finalEffort : '' };
 }
 
 function readAgyMeta() {
@@ -385,8 +403,17 @@ function writeRunMeta(metaPath, fields) {
     agyRootConversationId,
     agyStepIndex,
   };
-  writeFileSync(metaPath, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  safeChmod(metaPath, 0o600);
+  const tmpPath = `${metaPath}.tmp.${process.pid}.${Date.now()}`;
+  const body = JSON.stringify(data, null, 2) + '\n';
+  try {
+    writeFileSync(tmpPath, body, { encoding: 'utf8', mode: 0o600 });
+    safeChmod(tmpPath, 0o600);
+    renameSync(tmpPath, metaPath);
+  } catch {
+    try { rmSync(tmpPath, { force: true }); } catch {}
+    writeFileSync(metaPath, body, { encoding: 'utf8', mode: 0o600 });
+    safeChmod(metaPath, 0o600);
+  }
 }
 
 function killProcessTree(pid) {
@@ -451,12 +478,23 @@ async function run(name, recordMode, workdir, prompt, dshArgs) {
       ? process.env.DSH_REVIEW_MODEL || savedCfg.review || 'deepseek-v4-pro'
       : process.env.DSH_WORK_MODEL || savedCfg.work || 'deepseek-v4.1-flash';
   const modeConfigProvider = name === 'review' ? savedCfg.reviewProvider : savedCfg.workProvider;
+  const pickEnvEffort = (v) => {
+    const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+    return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(s) ? s : '';
+  };
+  const modeConfigEffort =
+    name === 'check'
+      ? ''
+      : name === 'review'
+        ? pickEnvEffort(process.env.DSH_REVIEW_EFFORT) || pickEnvEffort(process.env.DSH_EFFORT) || savedCfg.reviewEffort
+        : pickEnvEffort(process.env.DSH_WORK_EFFORT) || pickEnvEffort(process.env.DSH_EFFORT) || savedCfg.workEffort;
 
   const { provider: runtimeProvider, model: runtimeModel } = buildRuntimePatch(
     PATCH,
     patchTmp,
     modeDefaultModel,
     modeConfigProvider,
+    modeConfigEffort,
   );
 
   const startedAt = Date.now();

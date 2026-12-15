@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  accessSync,
   chmodSync,
   closeSync,
   constants,
@@ -12,6 +13,7 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -20,13 +22,16 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { defaultAntigravityDir } from './agy-windows.js';
 import { defaultBaseDir, runsDirOf } from './runs-store.js';
+import { MONITOR_TARGETS } from './types.js';
 import type {
-  CodexEffort, ConfigPayload, MonitorConfig, MonitorTarget, ProviderCatalogEntry, ProviderModelOption,
-  WorkbuddyEffort, WorkbuddyModelOption,
+  AllConfigPayload, CodexEffort, ConfigPayload, DshEffort, MonitorConfig, MonitorTarget, ProviderCatalogEntry,
+  ProviderModelOption, WorkbuddyEffort, WorkbuddyModelOption,
 } from './types.js';
 
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 const EFFORTS = new Set<unknown>(['low', 'medium', 'high', 'xhigh'] satisfies CodexEffort[]);
+const DSH_EFFORT_ORDER: DshEffort[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const DSH_EFFORTS = new Set<unknown>(DSH_EFFORT_ORDER);
 const WORKBUDDY_EFFORTS = new Set<unknown>([
   'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
 ] satisfies WorkbuddyEffort[]);
@@ -42,7 +47,16 @@ export function getDefaultConfig(target: MonitorTarget): MonitorConfig {
   if (target === 'workbuddy') {
     return { workModel: 'hy4flash-free', reviewModel: 'hy4flash-free', effort: 'high' };
   }
-  return { workModel: 'deepseek-v4.1-flash', reviewModel: 'deepseek-v4-pro', provider: '', workProvider: '', reviewProvider: '' };
+  return {
+    workModel: 'deepseek-v4.1-flash',
+    reviewModel: 'deepseek-v4-pro',
+    provider: '',
+    workProvider: '',
+    reviewProvider: '',
+    effort: '',
+    workEffort: '',
+    reviewEffort: '',
+  };
 }
 
 function isSafeName(value: unknown): value is string {
@@ -55,6 +69,18 @@ function isProvider(value: unknown): value is string {
 
 function isEffort(value: unknown): value is CodexEffort {
   return EFFORTS.has(value);
+}
+
+function isDshEffort(value: unknown): value is DshEffort {
+  return DSH_EFFORTS.has(value);
+}
+
+function isDshEffortSetting(value: unknown): value is DshEffort | '' {
+  return value === '' || isDshEffort(value);
+}
+
+function normalizeDshEffortInput(value: unknown): unknown {
+  return typeof value === 'string' ? value.trim().toLowerCase() : value;
 }
 
 function fields(value: unknown): Record<string, unknown> {
@@ -87,7 +113,28 @@ export function validateAndNormalizeConfig(target: MonitorTarget, input: unknown
   const reviewProvider = raw.reviewProvider === undefined ? provider : raw.reviewProvider;
   if (!isProvider(workProvider)) throw new Error('工作服务商名称包含非法字符或超过 120 个字符。');
   if (!isProvider(reviewProvider)) throw new Error('审查服务商名称包含非法字符或超过 120 个字符。');
-  return { workModel, reviewModel, provider: workProvider, workProvider, reviewProvider };
+  const effort = raw.effort === undefined ? '' : normalizeDshEffortInput(raw.effort);
+  if (!isDshEffortSetting(effort)) {
+    throw new Error('思考强度必须为空（自动）或 off、minimal、low、medium、high、xhigh、max。');
+  }
+  const workEffort = raw.workEffort === undefined ? effort : normalizeDshEffortInput(raw.workEffort);
+  const reviewEffort = raw.reviewEffort === undefined ? effort : normalizeDshEffortInput(raw.reviewEffort);
+  if (!isDshEffortSetting(workEffort)) {
+    throw new Error('工作思考强度必须为空（自动）或 off、minimal、low、medium、high、xhigh、max。');
+  }
+  if (!isDshEffortSetting(reviewEffort)) {
+    throw new Error('审查思考强度必须为空（自动）或 off、minimal、low、medium、high、xhigh、max。');
+  }
+  return {
+    workModel,
+    reviewModel,
+    provider: workProvider,
+    workProvider,
+    reviewProvider,
+    effort: workEffort,
+    workEffort,
+    reviewEffort,
+  };
 }
 
 function statIfExists(path: string) {
@@ -160,12 +207,21 @@ export function loadConfig(target: MonitorTarget, baseDir = defaultBaseDir(targe
   const workProvider = raw.workProvider === undefined ? provider : raw.workProvider;
   const reviewProvider = raw.reviewProvider === undefined ? provider : raw.reviewProvider;
   const finalWorkProvider = isProvider(workProvider) ? workProvider : '';
+  const rawEffort = normalizeDshEffortInput(raw.effort);
+  const baseEffort: DshEffort | '' = isDshEffortSetting(rawEffort) ? rawEffort : '';
+  const rawWorkEffort = raw.workEffort === undefined ? baseEffort : normalizeDshEffortInput(raw.workEffort);
+  const rawReviewEffort = raw.reviewEffort === undefined ? baseEffort : normalizeDshEffortInput(raw.reviewEffort);
+  const finalWorkEffort: DshEffort | '' = isDshEffortSetting(rawWorkEffort) ? rawWorkEffort : '';
+  const finalReviewEffort: DshEffort | '' = isDshEffortSetting(rawReviewEffort) ? rawReviewEffort : '';
   return {
     workModel,
     reviewModel,
     provider: finalWorkProvider,
     workProvider: finalWorkProvider,
     reviewProvider: isProvider(reviewProvider) ? reviewProvider : '',
+    effort: finalWorkEffort,
+    workEffort: finalWorkEffort,
+    reviewEffort: finalReviewEffort,
   };
 }
 
@@ -233,8 +289,13 @@ function isSameDir(candidate: string, protectedRoot: string): boolean {
   }
 }
 
-function protectedNativeDirs(clientHomeDir?: string): { subtrees: string[]; exactOnly: string[] } {
+function protectedNativeDirs(
+  clientHomeDirs?: string | readonly (string | undefined)[],
+): { subtrees: string[]; exactOnly: string[] } {
   const home = homedir();
+  const extraDirs = typeof clientHomeDirs === 'string'
+    ? [clientHomeDirs]
+    : (clientHomeDirs ?? []);
   const raw = [
     join(home, '.gemini', 'antigravity'),
     defaultAntigravityDir(),
@@ -246,7 +307,7 @@ function protectedNativeDirs(clientHomeDir?: string): { subtrees: string[]; exac
     process.env.CODEBUDDY_HOME,
     join(home, '.workbuddy'),
     join(home, '.workbuddy-ai'),
-    clientHomeDir,
+    ...extraDirs,
   ];
   const homePath = canonicalizePath(home);
   const subtrees = new Set<string>();
@@ -265,8 +326,11 @@ function protectedNativeDirs(clientHomeDir?: string): { subtrees: string[]; exac
   return { subtrees: [...subtrees], exactOnly: [...exactOnly] };
 }
 
-function assertNotProtectedDir(directory: string, clientHomeDir?: string): void {
-  const { subtrees, exactOnly } = protectedNativeDirs(clientHomeDir);
+function assertNotProtectedDir(
+  directory: string,
+  clientHomeDirs?: string | readonly (string | undefined)[],
+): void {
+  const { subtrees, exactOnly } = protectedNativeDirs(clientHomeDirs);
   for (const root of subtrees) {
     if (isInsideDir(directory, root)) {
       throw new Error('拒绝写入或修改受保护的原生配置目录。');
@@ -279,8 +343,12 @@ function assertNotProtectedDir(directory: string, clientHomeDir?: string): void 
   }
 }
 
-function assertWritableConfigPath(directory: string, configPath: string, clientHomeDir?: string): void {
-  assertNotProtectedDir(directory, clientHomeDir);
+function assertWritableConfigPath(
+  directory: string,
+  configPath: string,
+  clientHomeDirs?: string | readonly (string | undefined)[],
+): void {
+  assertNotProtectedDir(directory, clientHomeDirs);
   if (!lstatSync(directory).isDirectory()) throw new Error('配置目录必须是真实目录。');
   const cfgStat = statIfExists(configPath);
   if (cfgStat?.isSymbolicLink()) throw new Error('配置文件不能是符号链接。');
@@ -292,16 +360,18 @@ export function saveConfig(
   input: unknown,
   baseDir = defaultBaseDir(target),
   clientHomeDir?: string,
+  extraProtectedDirs?: readonly (string | undefined)[],
 ): ConfigPayload {
   const config = validateAndNormalizeConfig(target, input);
   const directory = resolve(baseDir);
   const configPath = join(directory, 'config.json');
-  assertNotProtectedDir(directory, clientHomeDir);
+  const protectedHomes = extraProtectedDirs ? [clientHomeDir, ...extraProtectedDirs] : clientHomeDir;
+  assertNotProtectedDir(directory, protectedHomes);
   const existingDir = statIfExists(directory);
   if (!existingDir) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
   }
-  assertWritableConfigPath(directory, configPath, clientHomeDir);
+  assertWritableConfigPath(directory, configPath, protectedHomes);
 
   const tempPath = join(directory, `.config.tmp.${process.pid}.${randomUUID()}`);
   const fd = openSync(tempPath, 'wx', 0o600);
@@ -312,7 +382,7 @@ export function saveConfig(
       closeSync(fd);
     }
     if (process.platform !== 'win32') chmodSync(tempPath, 0o600);
-    assertWritableConfigPath(directory, configPath, clientHomeDir);
+    assertWritableConfigPath(directory, configPath, protectedHomes);
     renameSync(tempPath, configPath);
   } finally {
     rmSync(tempPath, { force: true });
@@ -325,10 +395,12 @@ export function resetConfig(
   target: MonitorTarget,
   baseDir = defaultBaseDir(target),
   clientHomeDir?: string,
+  extraProtectedDirs?: readonly (string | undefined)[],
 ): ConfigPayload {
   const directory = resolve(baseDir);
   const configPath = join(directory, 'config.json');
-  assertNotProtectedDir(directory, clientHomeDir);
+  const protectedHomes = extraProtectedDirs ? [clientHomeDir, ...extraProtectedDirs] : clientHomeDir;
+  assertNotProtectedDir(directory, protectedHomes);
   const dirStat = statIfExists(directory);
   if (dirStat) {
     if (!dirStat.isDirectory()) throw new Error('配置目录必须是真实目录。');
@@ -344,6 +416,340 @@ export function resetConfig(
     }
   }
   return configPayload(target, getDefaultConfig(target), baseDir, clientHomeDir);
+}
+
+const TARGET_LABELS: Record<MonitorTarget, string> = {
+  codex: 'Codex',
+  dsh: 'DSH',
+  workbuddy: 'WorkBuddy',
+};
+
+function targetConfigError(target: MonitorTarget, detail: string): Error {
+  return new Error(`${TARGET_LABELS[target]} 配置无效：${detail}`);
+}
+
+interface PreparedConfigWrite {
+  target: MonitorTarget;
+  config: MonitorConfig;
+  directory: string;
+  configPath: string;
+}
+
+function precheckConfigWrite(
+  target: MonitorTarget,
+  input: unknown,
+  baseDir: string,
+  allClientHomeDirs: readonly (string | undefined)[],
+): PreparedConfigWrite {
+  let config: MonitorConfig;
+  try {
+    config = validateAndNormalizeConfig(target, input);
+  } catch (error) {
+    throw targetConfigError(target, error instanceof Error ? error.message : String(error));
+  }
+  const directory = resolve(baseDir);
+  const configPath = join(directory, 'config.json');
+  try {
+    assertNotProtectedDir(directory, allClientHomeDirs);
+    const dirStat = statIfExists(directory);
+    if (dirStat) {
+      if (!dirStat.isDirectory()) throw new Error('配置目录必须是真实目录。');
+      const cfgStat = statIfExists(configPath);
+      if (cfgStat) {
+        if (cfgStat.isSymbolicLink()) throw new Error('配置文件不能是符号链接。');
+        if (!cfgStat.isFile()) throw new Error('配置文件路径必须是普通文件。');
+      }
+    }
+  } catch (error) {
+    throw targetConfigError(target, error instanceof Error ? error.message : String(error));
+  }
+  return { target, config, directory, configPath };
+}
+
+interface PreparedConfigReset {
+  target: MonitorTarget;
+  directory: string;
+  configPath: string;
+  directoryExists: boolean;
+  configExists: boolean;
+}
+
+function precheckResetConfig(
+  target: MonitorTarget,
+  baseDir: string,
+  allClientHomeDirs: readonly (string | undefined)[],
+): PreparedConfigReset {
+  const directory = resolve(baseDir);
+  const configPath = join(directory, 'config.json');
+  try {
+    assertNotProtectedDir(directory, allClientHomeDirs);
+    const dirStat = statIfExists(directory);
+    if (!dirStat) {
+      return { target, directory, configPath, directoryExists: false, configExists: false };
+    }
+    if (!dirStat.isDirectory()) throw new Error('配置目录必须是真实目录。');
+    const cfgStat = statIfExists(configPath);
+    if (cfgStat) {
+      if (cfgStat.isSymbolicLink()) throw new Error('配置文件不能是符号链接。');
+      if (!cfgStat.isFile()) throw new Error('配置文件路径必须是普通文件。');
+    }
+    return {
+      target,
+      directory,
+      configPath,
+      directoryExists: true,
+      configExists: Boolean(cfgStat),
+    };
+  } catch (error) {
+    throw targetConfigError(target, error instanceof Error ? error.message : String(error));
+  }
+}
+
+function assertDistinctTargetDirs(items: readonly { target: MonitorTarget; directory: string }[]): void {
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j < items.length; j++) {
+      if (isSameDir(items[i].directory, items[j].directory)) {
+        throw new Error(
+          `三引擎配置目录不能重合：${TARGET_LABELS[items[i].target]} 与 ${TARGET_LABELS[items[j].target]} 指向同一目录。`,
+        );
+      }
+    }
+  }
+}
+
+interface StagedConfigWrite extends PreparedConfigWrite {
+  tempPath: string;
+  backupPath: string;
+  createdDir: boolean;
+}
+
+export function getAllConfigPayload(
+  baseDirs?: Partial<Record<MonitorTarget, string>>,
+  clientHomeDirs?: Partial<Record<MonitorTarget, string>>,
+): AllConfigPayload {
+  const payloadFor = (target: MonitorTarget): ConfigPayload => getConfigPayload(
+    target,
+    baseDirs?.[target] ?? defaultBaseDir(target),
+    clientHomeDirs?.[target],
+  );
+  return {
+    target: 'all',
+    configs: {
+      codex: payloadFor('codex'),
+      dsh: payloadFor('dsh'),
+      workbuddy: payloadFor('workbuddy'),
+    },
+  };
+}
+
+export function saveAllConfig(
+  input: Partial<Record<MonitorTarget, unknown>>,
+  baseDirs?: Partial<Record<MonitorTarget, string>>,
+  clientHomeDirs?: Partial<Record<MonitorTarget, string>>,
+): AllConfigPayload {
+  const allClientHomeDirs = MONITOR_TARGETS.map((target) => clientHomeDirs?.[target]);
+  const targetsToSave = MONITOR_TARGETS.filter((target) => input?.[target] !== undefined);
+  if (targetsToSave.length === 0) {
+    return getAllConfigPayload(baseDirs, clientHomeDirs);
+  }
+
+  const allResolvedDirs = MONITOR_TARGETS.map((target) => ({
+    target,
+    directory: resolve(baseDirs?.[target] ?? defaultBaseDir(target)),
+  }));
+  const prepared = targetsToSave.map((target) => precheckConfigWrite(
+    target,
+    input[target],
+    baseDirs?.[target] ?? defaultBaseDir(target),
+    allClientHomeDirs,
+  ));
+  assertDistinctTargetDirs(allResolvedDirs);
+
+  // Stage temp files in all target dirs BEFORE touching any existing config.json.
+  const staged: StagedConfigWrite[] = [];
+  try {
+    for (const item of prepared) {
+      let createdDir = false;
+      try {
+        const existingDir = statIfExists(item.directory);
+        if (!existingDir) {
+          mkdirSync(item.directory, { recursive: true, mode: 0o700 });
+          createdDir = true;
+        }
+        assertWritableConfigPath(item.directory, item.configPath, allClientHomeDirs);
+        staged.push({ ...item, tempPath: '', backupPath: '', createdDir });
+      } catch (error) {
+        if (createdDir) {
+          try { rmdirSync(item.directory); } catch { /* ignore non-empty */ }
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(`${TARGET_LABELS[item.target]} 配置保存失败：${detail}`);
+      }
+    }
+
+    // Re-check directory distinctness AFTER creating missing dirs so previously dangling
+    // parent symlinks that just became valid cannot alias two engines onto one config.json.
+    assertDistinctTargetDirs(allResolvedDirs);
+
+    for (const item of staged) {
+      let tempPath = '';
+      try {
+        assertWritableConfigPath(item.directory, item.configPath, allClientHomeDirs);
+        tempPath = join(item.directory, `.config.tmp.${process.pid}.${randomUUID()}`);
+        const fd = openSync(tempPath, 'wx', 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify(item.config, null, 2) + '\n', 'utf8');
+        } finally {
+          closeSync(fd);
+        }
+        if (process.platform !== 'win32') chmodSync(tempPath, 0o600);
+        item.tempPath = tempPath;
+      } catch (error) {
+        if (tempPath) rmSync(tempPath, { force: true });
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(`${TARGET_LABELS[item.target]} 配置保存失败：${detail}`);
+      }
+    }
+  } catch (error) {
+    for (const item of staged) {
+      if (item.tempPath) rmSync(item.tempPath, { force: true });
+      if (item.createdDir) {
+        try { rmdirSync(item.directory); } catch { /* ignore non-empty */ }
+      }
+    }
+    throw error;
+  }
+
+  // Commit with same-directory rename backups (zero extra disk blocks needed on rollback).
+  const committed: StagedConfigWrite[] = [];
+  const rollbackFailures: string[] = [];
+  try {
+    for (const item of staged) {
+      try {
+        assertWritableConfigPath(item.directory, item.configPath, allClientHomeDirs);
+        const existingCfg = statIfExists(item.configPath);
+        if (existingCfg?.isFile()) {
+          const backupPath = join(item.directory, `.config.bak.${process.pid}.${randomUUID()}`);
+          renameSync(item.configPath, backupPath);
+          item.backupPath = backupPath;
+        }
+        renameSync(item.tempPath, item.configPath);
+        item.tempPath = '';
+        committed.push(item);
+      } catch (error) {
+        // If we already moved existing configPath to backupPath before renameSync(tempPath) failed,
+        // restore it immediately so this item is not left missing.
+        if (item.backupPath && !statIfExists(item.configPath)) {
+          try {
+            renameSync(item.backupPath, item.configPath);
+            item.backupPath = '';
+          } catch {
+            rollbackFailures.push(`${TARGET_LABELS[item.target]} 原配置保留在备份 ${item.backupPath}`);
+          }
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(`${TARGET_LABELS[item.target]} 配置保存失败：${detail}`);
+      }
+    }
+  } catch (error) {
+    for (let i = committed.length - 1; i >= 0; i--) {
+      const done = committed[i];
+      try {
+        if (done.backupPath) {
+          renameSync(done.backupPath, done.configPath);
+          done.backupPath = '';
+        } else {
+          unlinkSync(done.configPath);
+        }
+      } catch {
+        rollbackFailures.push(
+          done.backupPath
+            ? `${TARGET_LABELS[done.target]} 原配置保留在备份 ${done.backupPath}`
+            : `${TARGET_LABELS[done.target]} 回滚删除失败（${done.configPath}）`,
+        );
+      }
+    }
+    for (const item of staged) {
+      if (item.tempPath) rmSync(item.tempPath, { force: true });
+      if (item.createdDir && !item.backupPath) {
+        try { rmdirSync(item.directory); } catch { /* ignore non-empty */ }
+      }
+    }
+    if (rollbackFailures.length > 0) {
+      const baseMsg = error instanceof Error ? error.message : String(error);
+      throw new Error(`${baseMsg}；回滚未完全恢复：${rollbackFailures.join('；')}`);
+    }
+    throw error;
+  }
+
+  for (const done of committed) {
+    if (done.backupPath) rmSync(done.backupPath, { force: true });
+  }
+
+  return getAllConfigPayload(baseDirs, clientHomeDirs);
+}
+
+export function resetAllConfig(
+  baseDirs?: Partial<Record<MonitorTarget, string>>,
+  clientHomeDirs?: Partial<Record<MonitorTarget, string>>,
+): AllConfigPayload {
+  const allClientHomeDirs = MONITOR_TARGETS.map((target) => clientHomeDirs?.[target]);
+  const prepared = MONITOR_TARGETS.map((target) => precheckResetConfig(
+    target,
+    baseDirs?.[target] ?? defaultBaseDir(target),
+    allClientHomeDirs,
+  ));
+  assertDistinctTargetDirs(prepared);
+
+  for (const item of prepared) {
+    if (!item.directoryExists || !item.configExists) continue;
+    try {
+      accessSync(item.directory, constants.W_OK);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`${TARGET_LABELS[item.target]} 配置删除失败：${detail}`);
+    }
+  }
+
+  // Move each config.json to a same-directory backup via renameSync (zero extra disk blocks),
+  // then unlink backups only after all targets succeed. Rollback simply renames backups back.
+  const moved: Array<{ item: PreparedConfigReset; backupPath: string }> = [];
+  const rollbackFailures: string[] = [];
+  try {
+    for (const item of prepared) {
+      if (!item.directoryExists || !item.configExists) continue;
+      const backupPath = join(item.directory, `.config.bak.${process.pid}.${randomUUID()}`);
+      try {
+        renameSync(item.configPath, backupPath);
+        moved.push({ item, backupPath });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new Error(`${TARGET_LABELS[item.target]} 配置删除失败：${detail}`);
+        }
+      }
+    }
+  } catch (error) {
+    for (let i = moved.length - 1; i >= 0; i--) {
+      const { item, backupPath } = moved[i];
+      try {
+        renameSync(backupPath, item.configPath);
+      } catch {
+        rollbackFailures.push(`${TARGET_LABELS[item.target]} 原配置保留在备份 ${backupPath}`);
+      }
+    }
+    if (rollbackFailures.length > 0) {
+      const baseMsg = error instanceof Error ? error.message : String(error);
+      throw new Error(`${baseMsg}；回滚未完全恢复：${rollbackFailures.join('；')}`);
+    }
+    throw error;
+  }
+
+  for (const { backupPath } of moved) {
+    rmSync(backupPath, { force: true });
+  }
+
+  return getAllConfigPayload(baseDirs, clientHomeDirs);
 }
 
 function addSuggestion(values: Set<string>, value: unknown): void {
@@ -490,13 +896,88 @@ function yamlBody(lines: string[], key: string, indent?: number): string[] {
   return field?.value === '' ? field.body : [];
 }
 
+function parseModelReasoning(
+  body: string[],
+  fieldIndent: number,
+): Pick<ProviderModelOption, 'supportedEfforts' | 'defaultEffort' | 'canDisableThinking'> {
+  const result: Pick<ProviderModelOption, 'supportedEfforts' | 'defaultEffort' | 'canDisableThinking'> = {};
+  const reasoningBody = yamlBody(body, 'reasoning', fieldIndent);
+  if (reasoningBody.length > 0) {
+    const supportedField = yamlField(reasoningBody, 'supportedEfforts');
+    const supportedBody = supportedField?.value === '' ? supportedField.body : [];
+    const efforts: DshEffort[] = [];
+    const inlineArrayMatch = supportedField ? /^\[(.*)\]$/.exec(supportedField.value) : null;
+    if (inlineArrayMatch) {
+      const inner = inlineArrayMatch[1].trim();
+      if (inner) {
+        for (const part of inner.split(',')) {
+          const val = yamlScalar(part).toLowerCase();
+          if (isDshEffort(val) && !efforts.includes(val)) efforts.push(val);
+        }
+      }
+    } else {
+      for (const item of yamlItems(supportedBody)) {
+        const val = yamlScalar(item.head).toLowerCase();
+        if (isDshEffort(val) && !efforts.includes(val)) efforts.push(val);
+      }
+    }
+    const defaultRaw = yamlField(reasoningBody, 'defaultEffort')?.value?.toLowerCase();
+    if (isDshEffort(defaultRaw)) result.defaultEffort = defaultRaw;
+    const canDisableRaw = yamlField(reasoningBody, 'canDisableThinking')?.value;
+    const offRefused = yamlField(reasoningBody, 'offRefused')?.value === 'true';
+    if (canDisableRaw === 'true') result.canDisableThinking = true;
+    else if (canDisableRaw === 'false') result.canDisableThinking = false;
+    if (inlineArrayMatch && inlineArrayMatch[1].trim() === '') {
+      result.supportedEfforts = [];
+    } else if (efforts.length > 0) {
+      if (result.canDisableThinking === true && !offRefused && !efforts.includes('off')) {
+        efforts.unshift('off');
+      }
+      result.supportedEfforts = efforts;
+    }
+    return result;
+  }
+
+  const reField = yamlField(body, 'reasoningEfforts', fieldIndent);
+  if (reField) {
+    if (reField.value === 'false') {
+      result.supportedEfforts = [];
+      return result;
+    }
+    if (reField.value === '' && reField.body.length > 0) {
+      const found = new Set<DshEffort>();
+      for (const entry of yamlEntries(reField.body)) {
+        const keyMatch = /^([^:#]+):/.exec(entry.head);
+        const key = keyMatch && yamlScalar(keyMatch[1]).toLowerCase();
+        if (isDshEffort(key)) found.add(key);
+      }
+      if (found.size > 0) {
+        result.supportedEfforts = DSH_EFFORT_ORDER.filter((level) => found.has(level));
+        return result;
+      }
+    }
+  }
+
+  if (yamlField(body, 'supportsReasoningEffort', fieldIndent)?.value === 'false') {
+    result.supportedEfforts = [];
+  }
+  return result;
+}
+
 function yamlModels(lines: string[]): ProviderModelOption[] {
   const models: ProviderModelOption[] = [];
   for (const { head, body, fieldIndent } of yamlItems(lines)) {
     const id = yamlValue(head, 'id') ?? yamlField(body, 'id', fieldIndent)?.value;
     if (!isSafeName(id)) continue;
     const name = yamlValue(head, 'name') ?? yamlField(body, 'name', fieldIndent)?.value;
-    models.push({ id, name: name?.slice(0, 120) || id });
+    const reasoning = parseModelReasoning(body, fieldIndent);
+    models.push({
+      id,
+      name: name?.slice(0, 120) || id,
+      ...(reasoning.supportedEfforts !== undefined ? { supportedEfforts: reasoning.supportedEfforts } : {}),
+      ...(reasoning.defaultEffort !== undefined ? { defaultEffort: reasoning.defaultEffort } : {}),
+      ...(reasoning.canDisableThinking !== undefined ? { canDisableThinking: reasoning.canDisableThinking } : {}),
+    });
   }
   return models;
 }
@@ -512,10 +993,22 @@ function mergeProvider(
     provider = { id, displayName: displayName.slice(0, 120) || id, models: [] };
     catalog.set(id, provider);
   }
-  const modelIds = new Set(provider.models.map((model) => model.id));
+  const byId = new Map(provider.models.map((model) => [model.id, model]));
   for (const model of models) {
-    if (modelIds.has(model.id)) continue;
-    modelIds.add(model.id);
+    const existing = byId.get(model.id);
+    if (existing) {
+      if (existing.supportedEfforts === undefined && model.supportedEfforts !== undefined) {
+        existing.supportedEfforts = model.supportedEfforts;
+      }
+      if (existing.defaultEffort === undefined && model.defaultEffort !== undefined) {
+        existing.defaultEffort = model.defaultEffort;
+      }
+      if (existing.canDisableThinking === undefined && model.canDisableThinking !== undefined) {
+        existing.canDisableThinking = model.canDisableThinking;
+      }
+      continue;
+    }
+    byId.set(model.id, model);
     provider.models.push(model);
   }
 }
@@ -534,7 +1027,14 @@ function readDshDesktopCatalog(
         const config = yamlBody(body, 'config', fieldIndent);
         const provider = yamlField(config, 'provider')?.value;
         const model = yamlField(config, 'model')?.value;
-        if (!desktopDefault && isSafeName(provider) && isSafeName(model)) desktopDefault = { provider, model };
+        const effortRaw = yamlField(config, 'reasoningEffort')?.value?.toLowerCase();
+        if (!desktopDefault && isSafeName(provider) && isSafeName(model)) {
+          desktopDefault = {
+            provider,
+            model,
+            ...(isDshEffort(effortRaw) ? { effort: effortRaw } : {}),
+          };
+        }
         break;
       }
       case 'dsh-connect-workbuddy': {

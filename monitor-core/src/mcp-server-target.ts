@@ -1,7 +1,7 @@
-import type { MonitorTarget } from './types.js';
+import type { MonitorServerTarget } from './types.js';
 
 export interface TargetConfig {
-  target: MonitorTarget;
+  target: MonitorServerTarget;
   title: string;
   serverName: string;
   resourceUri: string;
@@ -14,7 +14,22 @@ export interface TargetConfig {
   resetConfigToolName: string;
 }
 
-export function getTargetConfig(target: MonitorTarget): TargetConfig {
+export function getTargetConfig(target: MonitorServerTarget): TargetConfig {
+  if (target === 'all') {
+    return {
+      target: 'all',
+      title: 'Ask 监控',
+      serverName: 'ask-suite-monitor',
+      resourceUri: 'ui://ask-suite/monitor.html',
+      openToolName: 'open_ask_monitor',
+      listToolName: 'ask_list_runs',
+      detailToolName: 'ask_get_run_detail',
+      abortToolName: 'ask_abort_run',
+      getConfigToolName: 'ask_get_config',
+      saveConfigToolName: 'ask_save_config',
+      resetConfigToolName: 'ask_reset_config',
+    };
+  }
   if (target === 'dsh') {
     return {
       target: 'dsh',

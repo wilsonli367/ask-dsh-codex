@@ -49,11 +49,14 @@ export function fitPayloadUnderLimit(
   if (fits()) return next;
   next.windows = next.windows.map((window) => ({ ...window, title: clipStr(window.title, 60) }));
 
-  const activeDetailId = next.detail?.summary.runId;
+  const activeDetail = next.detail?.summary;
+  const isActiveDetail = (run: RunSummary | undefined) => Boolean(
+    activeDetail && run && run.runId === activeDetail.runId && run.target === activeDetail.target,
+  );
   const trimRunsTo = (minCount: number) => {
     while (!fits() && next.runs.length > minCount) {
       const last = next.runs[next.runs.length - 1];
-      if (activeDetailId && last?.runId === activeDetailId && next.runs.length > 1) {
+      if (isActiveDetail(last) && next.runs.length > 1) {
         next.runs.splice(next.runs.length - 2, 1);
       } else {
         next.runs.pop();
@@ -105,7 +108,7 @@ export function fitPayloadUnderLimit(
     if (!fits()) delete detail.diff.error;
   }
 
-  trimRunsTo(activeDetailId ? 1 : 0);
+  trimRunsTo(activeDetail ? 1 : 0);
   if (fits()) return next;
 
   next.windows = next.windows.map((window) => ({ ...window, title: clipStr(window.title, 20) }));
@@ -128,6 +131,7 @@ export function fitPayloadUnderLimit(
   }
 
   trimRunsTo(0);
+  if (!fits()) delete next.otherRunningRun;
   if (!fits() && next.detail) next.detail = null;
   if (!fits()) next.windows = next.windows.map((window) => ({ ...window, title: '' }));
   if (!fits()) throw new RangeError('Payload byte limit is smaller than the required window metadata');

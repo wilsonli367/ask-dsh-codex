@@ -47,9 +47,19 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
+const STARTUP_PID_GRACE_MS = 15_000;
+
 /** Reconcile stale "running" status when the runner process no longer exists. */
 export function reconcileMetaStatus(meta: RunMeta): RunStatus {
   if (meta.status !== 'running') return meta.status;
+  if (
+    meta.pid === 0 &&
+    Number.isFinite(meta.startedAt) &&
+    Date.now() - meta.startedAt < STARTUP_PID_GRACE_MS &&
+    meta.startedAt <= Date.now() + 60_000
+  ) {
+    return 'running';
+  }
   return isPidAlive(meta.pid) ? 'running' : 'aborted';
 }
 

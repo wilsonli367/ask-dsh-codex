@@ -1,0 +1,11 @@
+{
+  "name": "ask-suite",
+  "displayName": "Ask Suite",
+  "description": "统一整合 ask-codex (GPT/Codex)、ask-dsh (DeepSeek Harness) 与 ask-workbuddy (CodeBuddy CLI) 三大派单技能及三合一实时监控看板（Ask 监控），不含出图。",
+  "version": "2.0.0",
+  "suggestedPrompts": [
+    "用 ask-codex --check / ask-dsh --check / ask-workbuddy --check 检查三套派单工具连通性",
+    "用 ask-codex / ask-dsh / ask-workbuddy 在当前目录完成指定开发或终审任务",
+    "打开 Ask 监控查看当前会话的派单实时进度或调整三套引擎默认模型"
+  ]
+}

@@ -312,11 +312,12 @@ async function callRefresh(conversationId?: string, silentToast = false, relock 
   }
 }
 
-async function selectSession(conversationId: string, switchToSession = true) {
+async function selectSession(conversationId: string, switchToSession = true, allowRelock = false) {
   if (!conversationId) return;
   const allowCross = canCrossSession();
   if (!allowCross) {
     if (
+      !allowRelock &&
       !isConversationAllowedInSidePane(
         conversationId,
         state.lockedRootConversationId,
@@ -346,18 +347,25 @@ async function selectSession(conversationId: string, switchToSession = true) {
       generatedAt: string;
     }>(res);
     if (!payload || !state.data) throw new Error("未获取到会话详情");
-    if (
-      !canCrossSession() &&
-      state.lockedRootConversationId &&
-      payload.session &&
-      !isConversationAllowedInSidePane(
-        payload.session.summary.conversationId,
-        state.lockedRootConversationId,
-        state.data.sessions,
-        payload.session
-      )
-    ) {
-      return;
+    if (!canCrossSession() && payload.session) {
+      if (allowRelock) {
+        state.lockedRootConversationId = findRootConversationId(
+          state.data.sessions,
+          payload.session.summary.conversationId,
+          payload.session
+        );
+        state.requestedConversationId = payload.session.summary.conversationId;
+      } else if (
+        state.lockedRootConversationId &&
+        !isConversationAllowedInSidePane(
+          payload.session.summary.conversationId,
+          state.lockedRootConversationId,
+          state.data.sessions,
+          payload.session
+        )
+      ) {
+        return;
+      }
     }
     state.data = {
       ...state.data,
@@ -1130,9 +1138,15 @@ function renderQuotaAndExternalRow(
 
 function renderSessionView(data: BootstrapPayload): string {
   const { sessions, activeSession, settings } = data;
-  const showSessionPicker = canCrossSession();
+  const showFullPicker = canCrossSession();
   const q = state.searchQuery.trim().toLowerCase();
-  const filteredSessions = showSessionPicker
+  const activeId = activeSession?.summary.conversationId ?? "";
+  const baseSidePaneSessions = sessions.filter((s) => !s.parentConversationId || s.conversationId === activeId);
+  const sidePaneSessions =
+    activeSession && !baseSidePaneSessions.some((s) => s.conversationId === activeSession.summary.conversationId)
+      ? [activeSession.summary, ...baseSidePaneSessions]
+      : baseSidePaneSessions;
+  const filteredSessions = showFullPicker
     ? q
       ? sessions.filter(
           (s) =>
@@ -1142,32 +1156,37 @@ function renderSessionView(data: BootstrapPayload): string {
             s.workspace.toLowerCase().includes(q)
         )
       : sessions
-    : [];
+    : sidePaneSessions;
 
-  const activeId = activeSession?.summary.conversationId ?? "";
-  const optionsHtml = showSessionPicker
-    ? filteredSessions
-        .map((s) => {
-          const prefix = s.parentConversationId ? "↳ [子代理] " : "";
-          const activeDot = s.isActive ? "● " : "";
-          const childTag = s.childCount > 0 ? ` (+${s.childCount}子)` : "";
-          const label = `${activeDot}${prefix}${s.title}${childTag} · 峰值 ${fmtTokens(s.totals.peakContextTokens)} · 命中 ${fmtPct(s.totals.avgCacheHitRate)}`;
-          return `<option value="${escapeHtml(s.conversationId)}" ${s.conversationId === activeId ? "selected" : ""}>${escapeHtml(label)}</option>`;
-        })
-        .join("")
-    : "";
+  const optionsHtml = filteredSessions
+    .map((s) => {
+      const prefix = s.parentConversationId ? "↳ [子代理] " : "";
+      const activeDot = s.isActive ? "● " : "";
+      const childTag = s.childCount > 0 ? ` (+${s.childCount}子)` : "";
+      const label = showFullPicker
+        ? `${activeDot}${prefix}${s.title}${childTag} · 峰值 ${fmtTokens(s.totals.peakContextTokens)} · 命中 ${fmtPct(s.totals.avgCacheHitRate)}`
+        : `${activeDot}${prefix}${s.title}${childTag} · 峰值 ${fmtTokens(s.totals.peakContextTokens)}`;
+      return `<option value="${escapeHtml(s.conversationId)}" ${s.conversationId === activeId ? "selected" : ""}>${escapeHtml(label)}</option>`;
+    })
+    .join("");
+
+  const selectorCardHtml = showFullPicker
+    ? `<div class="card">
+        <div class="selector-row">
+          <input id="sessionSearch" class="search-input" type="search" placeholder="搜标题 / 模型 / ID…" value="${escapeHtml(state.searchQuery)}" />
+          <select id="sessionSelect" class="select-input">${optionsHtml || `<option value="">暂无会话</option>`}</select>
+        </div>
+      </div>`
+    : `<div class="card">
+        <div class="selector-row">
+          <select id="sessionSelect" class="select-input" aria-label="切换对话会话">${optionsHtml || `<option value="">暂无会话</option>`}</select>
+        </div>
+      </div>`;
 
   if (!activeSession) {
     return `
+      ${selectorCardHtml}
       <div class="card">
-        ${
-          showSessionPicker
-            ? `<div class="selector-row">
-                <input id="sessionSearch" class="search-input" type="search" placeholder="搜标题 / 模型 / ID…" value="${escapeHtml(state.searchQuery)}" />
-                <select id="sessionSelect" class="select-input">${optionsHtml || `<option value="">暂无会话</option>`}</select>
-              </div>`
-            : ""
-        }
         <div class="empty-state">本机暂未找到可解析的对话日志</div>
       </div>
     `;
@@ -1211,16 +1230,7 @@ function renderSessionView(data: BootstrapPayload): string {
         : "";
 
   return `
-    ${
-      showSessionPicker
-        ? `<div class="card">
-            <div class="selector-row">
-              <input id="sessionSearch" class="search-input" type="search" placeholder="搜标题 / 模型 / ID…" value="${escapeHtml(state.searchQuery)}" />
-              <select id="sessionSelect" class="select-input">${optionsHtml}</select>
-            </div>
-          </div>`
-        : ""
-    }
+    ${selectorCardHtml}
 
     ${parentBanner}
     ${alertBanner}
@@ -1954,8 +1964,7 @@ function bindEvents() {
   const selectEl = document.getElementById("sessionSelect") as HTMLSelectElement | null;
   if (selectEl) {
     selectEl.addEventListener("change", () => {
-      if (!canCrossSession()) return;
-      if (selectEl.value) void selectSession(selectEl.value, true);
+      if (selectEl.value) void selectSession(selectEl.value, true, !canCrossSession());
     });
   }
 
